@@ -1,81 +1,99 @@
 # Cleanup opportunities
 
-Active contributors: Mario Zechner, Zachary BENSALEM, kt
+Active contributors: Zachary BENSALEM, Sebastian Müller, Seth Karten, kt
 
-A verified inventory of cleanup candidates. Every claim below was checked
-against the working tree and `git ls-files` at survey time; uncertain items
-are marked as such. The codebase is otherwise clean: only the two TODOs listed
-here exist across fleet + engine source (`grep -rn "TODO\|FIXME"` over
-`packages/*/src` and `web/*/src`).
+Verified leftovers from the vendored-engine era (deleted 2026-08-27, commit
+`b31d4d8a5`) plus a few other observations. Every item below was checked
+against the current tree at `main`. Nothing here is broken-by-design; these
+are dead references, stale defaults, and vacuous gates.
 
-## Known TODOs (both in one file)
+## Vendored-era dead ends
 
-The engine has exactly two TODO comments, both in `packages/coding-agent/src/core/kernel/index.ts`:
+These files reference `UPSTREAM`, `packages/{agent,ai,tui,coding-agent}`, or
+`prime-agent-runtime/`, none of which exist anymore.
 
-- `packages/coding-agent/src/core/kernel/index.ts:1823`
-  `// TODO: plumb AbortSignal through AgentSession.prompt so disposal can cancel long-running child loops.`
-  (inside `dispose()`: disposal waits out host requests instead of cancelling them)
-- `packages/coding-agent/src/core/kernel/index.ts:1838`
-  `// TODO: replace this best-effort hard-exit path if Node exposes an awaitable process-exit cleanup hook.`
-  (inside `disposeSync()`, the `process.on('exit')` path)
+### CI and sync tooling
 
-Both are upstream-owned files; fixes belong in `PrimeIntellect-ai/prime-agent`
-and arrive via `node scripts/sync-upstream.mjs --apply <tag>`.
+| File | Problem |
+| --- | --- |
+| `.github/workflows/upstream-sync.yml` | Daily 04:17 cron job that reads the root `UPSTREAM` manifest (deleted) in its detect step, runs `scripts/sync-upstream.mjs`, and commits `UPSTREAM packages prime-agent-runtime package-lock.json` (all deleted paths). Its scheduled runs can only fail. Replace with a runtime-pin watch or delete. |
+| `scripts/sync-upstream.mjs` | "Sync the vendored upstream engine (packages/, prime-agent-runtime/) with the release pinned in the root UPSTREAM manifest." Reads `UPSTREAM` at repo root; the manifest and both target trees are gone. |
+| `.github/dependabot.yml` | Four `package-ecosystem: npm` entries for deleted directories `/packages/ai`, `/packages/agent`, `/packages/tui`, `/packages/coding-agent` (each with `open-pull-requests-limit: 0`), and a comment block that still describes the vendored model: "pinned by the root UPSTREAM manifest", "check:upstream fails CI", "updates arrive via node scripts/sync-upstream.mjs --apply". Neither `UPSTREAM` nor a `check:upstream` script exists anymore. The root ignore list (`@anthropic-ai/sdk`, `@google/genai`, `@mistralai/mistralai`, `chalk`, `esbuild`) still serves a purpose — all five remain in `package-lock.json` as transitive dependencies of the pinned runtime tarball, so they are engine-owned and should not get root-level bump PRs — but its comment justification ("declared in vendored packages/* manifests", "updated only via sync-upstream.mjs", "fail check:upstream") describes a world that no longer exists and needs rewriting. |
 
-## Oversized handwritten files
+### Scripts
+
+| File | Status | Evidence |
+| --- | --- | --- |
+| `scripts/build-binaries.sh` | Stale | Header says it mirrors `.github/workflows/build-binaries.yml` (deleted) and outputs to `packages/coding-agent/binaries/` (deleted). |
+| `scripts/setup-kernel-venv.sh` | Stale | Runs `npx tsx packages/coding-agent/src/core/kernel/bootstrap-cli.ts`; that file no longer exists. |
+| `scripts/profile-coding-agent-node.mjs` | Stale | Targets `packages/coding-agent/dist/cli.js` and `src/cli.ts`, plus `PI_CODING_AGENT_DIR`-era profiling of the deleted TUI/RPC startup. |
+| `scripts/session-transcripts.ts` | Stale | Imports `../packages/coding-agent/src/core/session-manager.js` (deleted); cannot run. |
+| `scripts/bench-attach-bytes.mjs` | Stale | Spawns the daemon from `packages/coding-agent/dist/cli.js` (deleted). |
+| `scripts/bench-daemon-startup.mjs` | Stale | Spawns the daemon from `packages/coding-agent/dist/bundle/cli.js` (deleted). The benchmark target now lives at `node_modules/prime-agent/dist/bundle/cli.js` (see `daemonCliEntrypoint()` in `web/server/src/daemon-runtime.ts`). |
+| `scripts/boot-bench.mjs` | Stale | Imports `packages/coding-agent/dist/core/kernel/{index,bootstrap,boot-gate}.js` (deleted). |
+| `scripts/session-context-stats.mjs` | Stale | Defaults to `~/.pi/agent/sessions` and reads `packages/ai/src/models.generated.ts` (deleted). |
+| `scripts/sync-versions.js` | Effectively stale | Syncs version lockstep across `packages/*`; only `packages/fleet-prime` remains, and its version is stamped by the release workflow (`npm --prefix packages/fleet-prime version ...`). Not referenced by any npm script or CI job. |
+| `scripts/read-tool-stats.mjs` | Stale paths | Defaults to `~/.pi/agent/sessions` (legacy; the runtime uses `~/.prime/agent/sessions`) and to `packages/coding-agent/src/core/tools/read.ts` (deleted) as the active-tool source. Accepts `--sessions-dir`, so it still works against real data if pointed there. |
+| `scripts/edit-tool-stats.mjs` | Stale paths | Same `~/.pi/agent/sessions` default plus `~/.pi/agent/extensions/edit.ts`. |
+| `scripts/cost.ts` | Stale paths | Hardcodes `~/.pi/agent/sessions` with no override flag. |
+| `scripts/stats.ts` | Stale paths | Defaults to `~/.pi/agent/sessions`; `--sessions-base` override exists. |
+| `scripts/tool-stats.ts` | Stale paths | Defaults to `~/.pi/agent/sessions`; `--sessions-dir` override exists. |
+| `scripts/check-browser-smoke.mjs` + `scripts/browser-smoke-entry.ts` | Still valid | Entry imports `@earendil-works/pi-ai`, which remains a pinned tarball dependency. Exposed as `npm run check:browser-smoke` but not part of `npm run check` or any CI job; wiring it in or dropping it are both reasonable. |
+| `scripts/install-shim-test.sh` | Still valid | Standalone shim smoke test for the current installer (prime-agent preservation, shim location, exec target). |
+| `scripts/lib/changelog-fragments.mjs` | Orphaned | Not imported by any script or workflow; fragment tooling for a changelog assembly that nothing invokes. |
+| `scripts/render-logo.py` | Still valid | Asset tooling, only referenced by itself. |
+
+### QA skill config
+
+`.factory/skills/qa/config.yaml` (untracked agent-tooling directory, git-
+ignored) defines three apps: `web-app` is correct, but `cli` and `tui`
+`path_patterns` point at deleted trees (`packages/coding-agent/src/cli/**`,
+`packages/coding-agent/src/core/sdk/**`, `packages/tui/**`) with a
+`build_command: npm run build` that now builds the web release instead. The
+`admin` persona describes permissions that do not exist in an auth-less
+single-user app. Stale against the product; only relevant if the QA skill is
+re-run.
+
+## TODO/FIXME inventory
+
+`rg "TODO|FIXME"` (case-sensitive, excluding `node_modules`, `dist`, and
+lockfiles) returns **0 matches** across the repo. Case-insensitive scanning
+only surfaces product vocabulary (the Todo tool, `ChatPlanTodo`, OpenUI
+`Todo` signature), not outstanding work markers.
+
+## Complexity hotspots
 
 | File | Lines | Note |
-|---|---|---|
-| `packages/ai/src/models.generated.ts` | 22,331 | Generated (`generatedPaths` in `UPSTREAM`). OK — regenerate, never hand-edit. |
-| `packages/coding-agent/src/core/agent-session.ts` | 11,748 | Largest handwritten file. Split candidate, but upstream-owned: propose upstream first. |
-| `packages/coding-agent/src/modes/interactive/interactive-mode.ts` | 10,031 | Same situation; ADR 0001 already shrank its responsibilities once. |
-| `packages/coding-agent/src/modes/daemon/daemon-mode.ts` | 7,262 | Upstream-owned. |
-| `packages/coding-agent/src/modes/daemon/daemon-supervisor.ts` | 5,527 | Upstream-owned. |
+| --- | --- | --- |
+| `web/design/src/components/fleet-pi/session-sidebar.tsx` | 2,104 (71 KB on disk) | Largest UI component by far; combines session list, project tree, and workspace navigation in one file. |
+| `web/server/src/event-mapper.ts` | 1,862 | Pure mapping layer; its size is matched by a ~52k-line test suite in `web/server/src/__tests__/event-mapper.test.ts`, which is what keeps it safe to refactor. |
+| `web/server/src/prime-bridge.ts` | 1,403 | Session registry, kernel gate, presentation persistence, OpenUI prompt transitions. |
 
-Largest fleet-side file is `web/design/src/components/fleet-pi/session-sidebar.tsx` (2,104 lines) — within normal component bounds but the biggest web/design file.
+No action required, but these are the three files where future growth will
+hurt most.
 
-## Untracked working-tree artifacts
+## Housekeeping
 
-None of these are committed (verified with `git ls-files`: zero tracked paths),
-and all are covered by `.gitignore`. They are local residue, not repo debt —
-safe to delete locally whenever convenient.
+- **`.DS_Store`**: none tracked (`git ls-files` is clean). Nothing to do.
+- **Untracked scratch directories**: `.agents/`, `.chunk/`, `.factory/`,
+  `.remember/`, and `docs/superpowers/` are git-ignored agent-tooling scratch
+  (the latter holds three dated planning docs from 2026-08-11). They are not
+  product code; the only tracked agent configs are `.codex/config.toml`,
+  `.codex/setup.sh`, and `.cursor/BUGBOT.md`, none of which carry
+  vendored-era references.
+- **`plans/`**: gitignored working plans (013–015) used as source material
+  for [Design decisions](background--design-decisions); intentionally not
+  shipped.
+- **Vacuous changelog gate**: the changelog-fragment workflow checks
+  `packages/fleet-prime/src/**`, but the launcher package has no `src/`
+  directory (only `bin/` and gitignored `dist/`). The gate passes
+  vacuously for every PR today; either point it at `bin/` or drop it until
+  the package grows source again.
 
-- `plans/` — 16 numbered plan documents (`001-sanitize-chart-color-html-sink.md`
- through `015-devendor-fleet-prime-web.md` plus `README.md`), most recently
- touched Aug 22. Historical planning scratch; `.gitignore` line 40.
-- `qa-results/` — QA run outputs (`report.md`, evidence images); ignored per-file.
-- `packages/coding-agent/dist/**/__pycache__/` — Python bytecode inside the
- built skills tree under the ignored `dist/`; regenerated by any rebuild.
-- No `web/app/dist` or `test-results` directories exist in the tree, and no
- `dist` or `__pycache__` path is tracked anywhere (`git ls-files` count: 0).
+## Related
 
-## Dead-end candidates
-
-Deliberately conservative: nothing to report. The two classic suspects are
-healthy — `models.generated.ts` is consumed by `model-registry.ts` /
-`providers.ts`, and vendored packages cross-import by design. No unused
-top-level fleet module was verified, so none is claimed.
-
-## Dependency-pin observations
-
-Trivially verifiable from manifests only:
-
-- `web/pnpm-workspace.yaml` pins `shiki: 4.4.2` to unify streamdown's
- published types with `@streamdown/code` (3.x) vs `@pierre/diffs` (4.x) — a
- documented conflict resolution; revisit when the consumers converge.
-- `nanoid: ^3.3.18` override for GHSA-2v37-7h3g-55p8 can be dropped once the
- transitive requirement via postcss clears it naturally.
-- `web/pnpm-workspace.yaml` `trustPolicyExclude` lists
- `@pierre/theme@2.0.0` and `semver@6.3.1` as provenance-downgraded lockfile
- entries ("Revisit after upstream restores provenance or entries are bumped").
-
-Routine updates stay subject to the 7-day cooldown (`.npmrc`
-`min-release-age=7`, pnpm `minimumReleaseAge: 10080`); no audit was run for
-this survey.
-
-## Rules that constrain any cleanup
-
-- Vendored paths (`packages/`, `prime-agent-runtime/`) cannot be edited or
- deleted locally — see `droid-wiki/background/design-decisions.md` decision 1.
-- Deleting anything under `web/server` requires re-checking the adapter
- contract (`web/docs/architecture/fleet-adapter-contract-v1.md`) first.
+- [Design decisions](background--design-decisions) — the de-vendor plan
+  that orphaned the files above
+- [Release pipeline](deployment--release-pipeline) — the workflows that
+  replaced the vendored sync model
+- [Deployment](deployment) — runtime pin and its checks

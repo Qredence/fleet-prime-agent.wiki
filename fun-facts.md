@@ -1,37 +1,32 @@
-# Fun Facts
+# Fun facts
 
-Verified trivia from the repository's history. Every item below was measured or read directly; nothing is folklore. Dates and figures cross-check against [by-the-numbers.md](by-the-numbers) and [lore.md](lore).
+Oddities and records from the git history of Qredence/fleet-prime-agent, each verified against `origin/main` at HEAD `135138f5a` (2026-08-29).
 
-## 1. The name is on its third owner, but the `pi` never left
+## The oldest living code is Mario Zechner's, from day one
 
-This codebase descends from Mario Zechner's [pi-mono](https://github.com/badlogic/pi-mono) (the README thanks that lineage explicitly), passed through Prime Intellect, and now ships as Qredence's Fleet product — yet every npm package still carries the founding prefix: `@earendil-works/pi-ai`, `pi-agent-core`, `pi-tui`, `pi-coding-agent`. The "Earendil" scope arrived on 2026-05-07 in commit `3e5ad67e0 "chore: migrate pi packages to earendil works scope"`. Eärendil is Tolkien's mariner who carries a star's light across the sky — an apt namesake for an agent product, though the repo only records *when* the name changed, not why. The fleet half of "Fleet Prime" dates to 2026-08-13, when commit `8a9fe581e` rebranded the web app and added the `fleet-prime.sh` launcher.
+Git blame on files present at HEAD traces their oldest lines back to the initial commit `a74c5da11` (2025-08-09), authored by Mario Zechner of pi-mono fame. Survivors with 2025-08-09 blame dates include `biome.json`, `tsconfig.base.json`, and `scripts/sync-versions.js` — a version-sync script written for a monorepo layout that no longer exists. The repo's `README.md` credits the lineage explicitly (line 116): "powered by Prime Agent, whose lineage includes pi-mono by Mario Zechner."
 
-## 2. An entire host abstraction was executed by ADR
+## Three PR numbering sequences in one history
 
-[docs/adr/0001-kill-interactivemode-localsessionhost.md](../docs/adr/0001-kill-interactivemode-localsessionhost.md) is the repo's first architecture decision record, and it does not mince words: `InteractiveModeLocalSessionHost` was a "legacy" backdoor that handed terminal UI code raw `AgentSession`, `SessionManager`, and `ExtensionRunner` objects. Every feature built through it silently broke daemon mode, so rather than patch call sites one by one, the team deleted the whole class of escape hatch. The removal ran as three coordinated PRs on 2026-08-11 and bumped the daemon wire protocol to v8 in the process. `CONTEXT.md` now bans the very vocabulary — "local host", "host services", "legacy bridge" are listed anti-terms. It is rare for a codebase to outlaw not just a pattern but its name.
+The commit log contains three incompatible PR number spaces because the repo is a palimpsest: pi-mono-era merges past #4000 (e.g. `#4261 badlogic/kitty-image-ids`, 2026-05-07), PrimeIntellect prime-agent numbers up to `#1794` on `upstream/main` ("prepare v0.8.1 release", 2026-08-26), and Qredence's own sequence that starts over at single digits (#5 on 2026-08-13, reaching #85 by 2026-08-29). `PR #76` is therefore ambiguous: it is both "add Prime Agent presentation contracts" (2026-08-25) and, from June 2026 upstream history, "add python-backed skills".
 
-## 3. The oldest surviving code is tab completion
+## The UPSTREAM manifest lived for four days
 
-Five TypeScript files from the very first commit (`a74c5da11`, 2025-08-09, "Initial monorepo setup") still sit at their original paths: `packages/agent/src/agent.ts`, `packages/tui/src/autocomplete.ts`, and `packages/tui/src/index.ts`, among others. Git blame shows lines in them dated 2025-08-09 — day zero. Through three owners, two renames, and 4,600+ commits, pressing Tab has been completing things with code written before anything else in the tree existed.
+The vendored-era sync machinery — `UPSTREAM` manifest, `scripts/sync-upstream.mjs`, and `.github/workflows/upstream-sync.yml` — was added in one commit (`3f13bb13a`, 2026-08-23) and the manifest it pinned was deleted in the de-vendor commit (`b31d4d8a5`, 2026-08-27). The manifest's four-day life was pinned to prime-agent `v0.8.0` with SHA `8d7deeab…`. Both leftovers are still in the tree and still reference the deleted manifest: `sync-upstream.mjs` line 21 reads `join(root, "UPSTREAM")`, and `upstream-sync.yml` line 36 does `readFileSync("UPSTREAM")`. Either would fail immediately if run.
 
-## 4. Two TODOs guard the exit door
+## A 71 KB React component holds the sidebar together
 
-The entire fleet-plus-engine source tree contains exactly **two** TODO comments, and both live at the end of the same file, `packages/coding-agent/src/core/kernel/index.ts`:
+`web/design/src/components/fleet-pi/session-sidebar.tsx` is the largest source file in the repo: 71,315 bytes and 2,104 lines. It grew from `web/design/src/components/fleet/session-sidebar.tsx` and was moved into the `fleet-pi` namespace by `875d1fb15` ("fold fleet namespace into fleet-pi", 2026-08-21). The second-largest is the adapter itself, `web/server/src/event-mapper.ts` (1,862 lines), whose test suite is the largest test file at 52,862 bytes.
 
-> Line 1823: `// TODO: plumb AbortSignal through AgentSession.prompt so disposal can cancel long-running child loops.`
+## Bot math, with a caveat
 
-> Line 1838: `// TODO: replace this best-effort hard-exit path if Node exposes an awaitable process-exit cleanup hook.`
+Of 4,665 commits, 132 are authored by `[bot]` identities (2.8%): 91 `github-actions[bot]` contributor-approval commits from the upstream era (Jan–May 2026) and 41 `dependabot[bot]` dependency bumps (Jun–Aug 2026). Commits carrying a `Co-authored-by: …[bot]` trailer number 42 (0.9%), of which 41 are dependabot's own. These are lower bounds by construction: inline AI tools leave no trailer. The one machine-readable AI convention in the log is the `codex:` subject prefix — 14 commits so far, all in the Fleet era, all of the form "codex: address PR review feedback (#N)" or "codex: fix CI failure on PR #N", first appearing on 2026-08-13 for PR #5.
 
-Both are about shutdown hygiene — cancelling runaway child work and exiting cleanly. For a self-improving agent whose whole job is spawning processes, the known debt concentrates precisely on how to stop.
+## This wiki is not in the repo
 
-## 5. A generated file dwarfs everything humans wrote
+`droid-wiki/` is listed in `.gitignore` (line 53). The wiki you are reading lives inside the working tree, is generated, and never gets committed — the repo's documentation of record is `AGENTS.md`, `CONTEXT.md`, `README.md`, and `web/docs/`.
 
-The largest file in the repository is `packages/ai/src/models.generated.ts` at **22,331 lines** — a machine-generated model catalog that no human maintains (the root `UPSTREAM` manifest even whitelists it from sync verification). The largest handwritten file, `packages/coding-agent/src/core/agent-session.ts` at 11,748 lines, is barely half its size. And the third-largest file overall is a single test suite, `test/daemon-mode.test.ts`, at 10,356 lines.
+## Related
 
-## 6. Fifty-five releases in ninety-nine days
-
-Between the first tag (`v0.0.1-demo.1`, 2026-05-14 — followed by five more demo tags the same day) and `v0.8.0` (2026-08-21), this lineage cut **55 release tags**, including four minor versions in eighteen days during August 2026. Six of those demo tags share a single birthday, which may be a record for release-day enthusiasm.
-
----
-
-Related: [by-the-numbers.md](by-the-numbers) · [lore.md](lore) · [overview/architecture.md](overview--architecture)
+- [By the numbers](by-the-numbers): the full counts behind these facts
+- [Lore](lore): the era timeline, including the de-vendor migration

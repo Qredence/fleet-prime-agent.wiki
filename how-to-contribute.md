@@ -1,69 +1,72 @@
-# Contributing
+# How to contribute
 
-Active contributors: Mario Zechner, kt, Zachary BENSALEM
+Active contributors: Mario Zechner, kt, Zachary BENSALEM, Armin Ronacher
 
-How work is organized in this repository: where fleet code may live, how to pick tasks, what a completed change looks like, and the git safety rules that make parallel agents possible.
+How work gets picked up, reviewed, and merged in Fleet Prime Agent. The step-by-step branch-to-PR cycle lives in [Development workflow](how-to-contribute--development-workflow); code style and architectural rules live in the sibling page [Patterns and conventions](how-to-contribute--patterns-and-conventions).
 
-## Repository philosophy
+## Where work comes from
 
-Fleet Prime Agent is two things in one repository:
+- **Issues.** Bug reports and feature requests use the templates in `.github/ISSUE_TEMPLATE/` (`bug_report.yml`, `feature_request.yml`). Blank issues are disabled (`config.yml`); the config also links to GitHub Discussions and the wiki. Templates apply the `bug` or `enhancement` label automatically. Note that the package dropdown still lists the deleted engine packages (`coding-agent`, `tui`, `agent`, `ai`) alongside `web (web chat UI)` and `installer`; pick `web` for anything in `web/` and `installer` for `install.sh` / `fleet-prime.sh`.
+- **Labels.** The label set is small and generic: `bug`, `enhancement`, `documentation`, `dependencies`, `github_actions`, `good first issue`, `help wanted`, `question`, `duplicate`, `invalid`, `wontfix`, and `no-changelog`. `no-changelog` opts a PR out of the changelog fragment CI gate. There are no per-package surface labels; describe affected areas in the issue body instead.
+- **Discussions.** Questions and ideas go to [GitHub Discussions](https://github.com/Qredence/fleet-prime-agent/discussions) first. Templates exist for general topics, bug reports, and feature requests (`.github/DISCUSSION_TEMPLATE/`).
+- **Security.** Vulnerabilities are reported privately per `SECURITY.md`, never as public issues.
 
-- **The Qredence fleet product** — the web interface and its glue. Fleet-owned code lives ONLY in `web/` (pnpm workspace: `web/app`, `web/design`, `web/protocol`, `web/server`), `scripts/`, and root-level files (`AGENTS.md`, `install.sh`, `fleet-prime.sh`, `.github/`, `.circleci/`, `biome.json`, `.npmrc`, `doctor.config.jsonc`, workflows).
-- **The upstream engine** — `packages/{ai,agent,tui,coding-agent}` and `prime-agent-runtime/` are a byte-for-byte copy of `PrimeIntellect-ai/prime-agent` at the tag pinned in the root `UPSTREAM` manifest. They are never edited locally; `npm run check:upstream` fails CI on any drift.
+When claiming an issue, leave a comment so maintainers can assign it. `CODEOWNERS` routes all reviews to `@zochory`.
 
-Consequence: an engine bug or feature is fixed upstream (`PrimeIntellect-ai/prime-agent`) and consumed here through `node scripts/sync-upstream.mjs --apply <tag>`. A fleet bug is fixed in `web/`, `scripts/`, or root files directly. If you find yourself editing a file under `packages/` or `prime-agent-runtime/` to fix a product problem, stop — that change will be rejected by `check:upstream`.
+## Pull request process
 
-The boundary inside the web stack matters too: only `web/server` may import `@earendil-works/*` engine packages. `web/app/src` and `web/design/src` talk HTTP (NDJSON + SSE) exclusively, against the contracts in `web/protocol/src/chat-protocol.ts`.
+From `CONTRIBUTING.md`:
 
-## Picking work
+- One logical change per PR, containing only related files. Split unrelated fixes into separate PRs.
+- Maintainers review and merge; contributors do not merge their own PRs.
+- Complete the checklist in `.github/PULL_REQUEST_TEMPLATE.md`:
+  - Read `CONTRIBUTING.md` and `AGENTS.md`
+  - `npm run check` passes locally
+  - Tests added or updated for the changed behavior
+  - A changelog entry for each affected package (see the changelog rules in [Development workflow](how-to-contribute--development-workflow))
+  - The PR targets `main` and contains only related changes
 
-- Issues carry `pkg:*` labels marking affected packages: `pkg:agent`, `pkg:ai`, `pkg:coding-agent`, `pkg:tui`. Add every relevant label when an issue spans several.
-- A label pointing at a vendored package usually means the fix belongs upstream; the local work is then verifying the synced result against the fleet adapter.
-- Anything touching the public engine surface the adapter consumes — `createAgentSession`, `AgentSessionEvent`, `ExtensionUIContext`, `IpythonKernelProvisioner`, `SessionManager` — or the daemon protocol constants implies coordinated `web/server` changes in the same PR.
+Local setup for a contribution (also in `CONTRIBUTING.md`):
 
-## PR expectations
+1. Fork and clone.
+2. `npm ci` at the repo root, then `pnpm install --dir web`. Never run pnpm at the root and never run npm inside `web/` (details and the cleanup procedure for a root-pnpm accident are in [Development workflow](how-to-contribute--development-workflow)).
+3. Branch, change, check, test, push, open a PR into `main`.
 
-- Work happens on feature branches until the user approves the result. Never merge PRs on your own initiative.
-- Stage files by explicit path (`git add web/server/src/foo.ts`). `git add -A` and `git add .` are forbidden — see below.
-- Commit messages follow the existing conventional-style prefixes visible in `git log`: `fix(web):`, `feat(web-server):`, `feat(web-app):`, `chore(deps):`, `ci(circleci):`, `fix(coding-agent):`. Include `fixes #<number>` or `closes #<number>` when the change resolves an issue.
-- No emojis anywhere: commits, PR titles, comments, code.
-- The husky pre-commit hook runs the entire `npm run check` pipeline before every commit, so have the tree green before you attempt to commit.
+## Review expectations
+
+- Reviewers focus on the boundary rules from `AGENTS.md`: browser code (`web/app/src`, `web/design/src`) must not import `prime-agent`; only `web/server` may. Wire changes need a protocol update in `web/protocol/src/chat-protocol.ts` and mapper coverage. The full set is summarized in [Patterns and conventions](how-to-contribute--patterns-and-conventions).
+- `npm run check` is the baseline gate and runs in CI; it formats and fixes in place (`biome check --write`), so reviewers expect a clean diff without formatter noise.
+- Engine behavior (providers, models, daemon protocol, CLI) belongs upstream in `PrimeIntellect-ai/prime-agent`. A PR that patches the pinned runtime instead of upgrading the pin will be bounced.
+- Comment posting has its own etiquette in `AGENTS.md`: write the full comment to a temp file and use `gh issue comment --body-file` / `gh pr comment --body-file`, post exactly one final comment, keep it concise and technical.
 
 ## Definition of done
 
-A change is done when all of the following hold:
+A change is done when:
 
-1. `npm run check` passes end to end (upstream integrity, Biome, `tsgo`, installer static checks, browser smoke bundle, rendering contract checks, web typecheck). Get the full output, no tail.
-2. Tests covering the touched areas are written AND actually executed. `npm run check` does NOT run tests. Engine tests run per-package with vitest; web tests run with `pnpm --dir web test`.
-3. The adapter contract is respected: if the change touches the engine-to-browser surface, `web/docs/architecture/fleet-adapter-contract-v1.md` was reviewed and `web/server` updated in the same PR.
-4. No vendored path drifted: `git status` shows nothing under `packages/` or `prime-agent-runtime/` unless it came from a `sync-upstream.mjs --apply`.
-5. New dependency updates respect the 7-day minimum release age (`min-release-age=7` in `.npmrc`); urgent security patches override explicitly with `npm install --min-release-age=0 <pkg>`.
+- `npm run check` is green: runtime manifest check, Biome, installer check, rendering contract checks, and web typechecks all pass (component breakdown in [Development workflow](how-to-contribute--development-workflow)).
+- Focused tests pass. `npm run check` does not run tests; run the affected suites from their package roots, e.g. `cd web/server && pnpm exec vitest run src/__tests__/prime-bridge.test.ts`. Test conventions and the runbook are in [Testing](how-to-contribute--testing).
+- CI is green: GitHub Actions (`build-check`, `test-web`, `build-check-test` gate, changelog fragment) and CircleCI (`build-check`, `test-web`, `ci-success`).
+- If the change touches a test file, that test file has been run and iterated until green (`AGENTS.md` is explicit about this).
 
-## Multi-agent git safety summary
+## Parallel agents: git rules
 
-Multiple agents may work on different files in the same tree simultaneously. The rules exist so nobody destroys a colleague's uncommitted work:
+Multiple agents (and humans) may work in the same worktree at once. `AGENTS.md` encodes the safety rules; they apply to every contributor:
 
-Allowed and expected:
+- **Stage only your own files.** Always `git add <specific-file-paths>`. Never `git add -A` or `git add .`; those sweep up other agents' uncommitted work.
+- **Verify before committing.** Run `git status` and confirm only your session's files are staged.
+- **Forbidden operations.** These can destroy other agents' work and must not be used: `git reset --hard`, `git checkout .`, `git clean -fd`, `git stash`, `git add -A` / `git add .`, and `git commit --no-verify` (the pre-commit hook runs the full check chain; bypassing it is never allowed).
+- **Safe push flow.** `git pull --rebase && git push`. On rebase conflicts, resolve only files you modified; if a conflict lands in someone else's file, abort and ask. Never force push.
+- **Closing issues via commit.** Include `fixes #<number>` or `closes #<number>` in the commit message so the issue closes automatically on merge.
 
-- `git status` before every stage; track exactly which files YOU created or modified this session.
-- `git add <explicit-path>` listing only your files. It is always fine to include `packages/ai/src/models.generated.ts` alongside your files when a build regenerated it.
-- `git pull --rebase` before pushing; resolve conflicts only in your own files.
+## Scope guardrails
 
-Forbidden outright:
+From `AGENTS.md`: ask before removing code that appears intentional, do not preserve backward compatibility unless requested, and never remove or downgrade code to fix type errors caused by outdated dependencies (upgrade the dependency instead). See [Patterns and conventions](how-to-contribute--patterns-and-conventions) for the TypeScript, formatting, and error-handling rules reviewers hold PRs to.
 
-- `git add -A`, `git add .` — sweeps up other agents' work.
-- `git reset --hard`, `git checkout .`, `git clean -fd` — destroy uncommitted/untracked changes.
-- `git stash` — stashes ALL changes including other agents' work.
-- `git commit --no-verify` — bypasses the required pre-commit checks.
-- Force push, ever.
+## See also
 
-If a rebase conflicts inside a file you did not modify, abort and ask instead of resolving it.
-
-## Related pages
-
-- [Development workflow](how-to-contribute--development-workflow) — branch, commit, rebase, review, and upstream-sync PR handling
-- [Testing](how-to-contribute--testing) — what to run for each layer and what never to run
-- [Debugging](how-to-contribute--debugging) — runtime debugging runbook and common failure recoveries
-- [Tooling](how-to-contribute--tooling) — the `npm run check` pipeline decomposed
-- [Patterns and conventions](how-to-contribute--patterns-and-conventions) — hard boundaries and code style rules
-- [Overview](overview) — what the product is
+- [Development workflow](how-to-contribute--development-workflow) — branch, install, dev server, checks, CI, releases
+- [Testing](how-to-contribute--testing) — suites, doubles, how to run
+- [Debugging](how-to-contribute--debugging) — logs and a failure runbook
+- [Tooling](how-to-contribute--tooling) — scripts, configs, CI tooling
+- [Getting started](overview--getting-started) — first-run setup
+- [Web API](api--web-api) and [Daemon protocol](api--daemon-protocol) — the surfaces contributions usually touch

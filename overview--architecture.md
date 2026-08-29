@@ -1,106 +1,122 @@
 # Architecture
 
-Fleet Prime Agent is a layered system: a browser UI talks HTTP to a Node server, which drives the engine's `AgentSession` in-process. A parallel terminal path (TUI and daemon) reaches the same session runtime through `AgentConnection`. This page maps the layers and the seams between them.
+Active contributors: Zachary BENSALEM, kt, Sebastian Müller
 
-## Bird's-eye view
+Fleet Prime Agent is three layers: a browser SPA, an adapter server that is the only importer of the Prime Agent runtime, and the pinned engine itself (a daemon plus per-session workers). Between browser and server the contract is HTTP with typed frames defined in `web/protocol/src/chat-protocol.ts`. Between server and engine the contract is the upstream `AgentConnection` seam over the daemon protocol. This page traces both boundaries.
+
+## Layer map
 
 ```mermaid
 graph TD
-    subgraph Browser["Browser (web/app + web/design)"]
-        Routes["TanStack Start routes"]
-        Chat["use-pi-chat hooks"]
+    subgraph Browser
+        UI[web/app route index.tsx]
+        Hooks[lib/pi hooks: use-pi-chat, chat-stream-state]
+        Design[web/design components: chat shell, tool cards, panels]
     end
-    subgraph Server["web/server (Node)"]
-        Handlers["HTTP handlers"]
-        Bridge["PrimeBridge singleton"]
-        Mapper["event-mapper"]
+    subgraph ServerProcess [Node process - TanStack Start server]
+        Routes[web/app routes/api/** thin wrappers]
+        Handlers[web/server handlers/*.ts]
+        Bridge[PrimeBridge singleton]
+        Mapper[event-mapper.ts pure functions]
+        Config[prime-config.ts singletons]
     end
-    subgraph Engine["packages/coding-agent"]
-        Session["AgentSession"]
-        Tools["Tools: IPython, bash, edit..."]
-        Kernel["IPython kernel (Python)"]
-        SM["SessionManager (JSONL)"]
+    subgraph Engine [Pinned prime-agent runtime]
+        Daemon[prime-agent daemon on unix socket]
+        Worker[resident AgentSession worker]
+        Kernel[managed IPython kernel]
     end
-    Routes -->|"NDJSON POST / SSE GET"| Handlers
+    UI --> Hooks
+    Hooks -->|NDJSON turn POST /api/chat| Routes
+    Hooks -->|SSE GET /api/chat/events| Routes
+    Routes --> Handlers
     Handlers --> Bridge
-    Bridge -->|"createAgentSession()"| Session
-    Session --> Tools
-    Tools --> Kernel
-    Session --> SM
-    Mapper -->|"AgentSessionEvent → ChatStreamEvent[]"| Handlers
+    Bridge --> Mapper
+    Handlers --> Config
+    Bridge -->|DaemonAgentConnection attach| Daemon
+    Daemon --> Worker
+    Worker --> Kernel
+    Worker -->|AgentConnectionEvent stream| Bridge
+    Bridge -->|ChatStreamEvent frames| Handlers
 ```
 
-## Layers
+## The browser boundary
 
-### 1. Browser: `web/app` + `web/design`
+`web/app/src/routes/index.tsx` is the only page route; everything is one workspace shell with a session sidebar, chat panel, and right panels (workspace tree, artifacts, resources, session insights). API access is centralized in two client modules:
 
-`web/app/src/routes/` defines TanStack Start pages and `/api/*` route handlers that delegate to `web/server`. Client state lives in `web/app/src/lib/pi/`: `use-pi-chat.ts` manages the turn loop over NDJSON, one `EventSource` per session carries out-of-turn pushes, and `chat-stream-state.ts` reduces `ChatStreamEvent` frames into message state.
+- `web/app/src/lib/pi/chat-client.ts` — typed fetch wrappers for every endpoint, with zod schema validation of responses.
+- `web/app/src/lib/pi/chat-fetch.ts` — low-level request plumbing and the `ChatRequestError` type.
 
-`web/design` is the component library: shadcn primitives, the chat shell under `src/components/fleet-pi/`, tool cards under `src/components/agents/tools/`, and OpenUI generative components under `src/components/openui/`. Browser packages import only `@prime-agent/web-protocol` types, never engine code.
+Two transports carry agent events:
 
-### 2. Protocol: `web/protocol`
+1. **NDJSON turn stream** — `POST /api/chat` returns `application/x-ndjson`, one `ChatStreamEvent` JSON object per line, for the active turn. The `start` frame advertises `adapterCapabilities` (currently `reasoning-summary-v1`).
+2. **SSE replay channel** — `GET /api/chat/events?sessionId=` is an `EventSource` for out-of-turn pushes. It replays the per-session ring buffer using `Last-Event-ID`, and emits a `connected` frame that re-advertises capabilities on every (re)connect.
 
-The contract between browser and server: `ChatStreamEvent`, request/response schemas (Zod), provider catalog, plan-presentation contracts (`fleet-contract.ts`). Both sides validate against it; `event-mapper.ts` output is typed as protocol events.
+When the ring buffer overflows (capacity 500), the server emits a `state: resync-required` frame and the client rehydrates from `GET /api/chat/session`. The reducer in `web/app/src/lib/pi/chat-stream-state.ts` applies frames idempotently by message/tool identity, and `web/app/src/lib/pi/use-pi-chat.ts` keeps at most one authoritative stream per session: during an active turn the NDJSON stream wins and SSE frames are skipped.
 
-### 3. Server adapter: `web/server`
+`VITE_FLEET_PI_CHAT_RUNTIME_URL` can point the browser at a remote runtime, which is why every handler is a process-agnostic `Request → Response` function.
 
-Handlers in `src/handlers/` are process-agnostic `Request → Response` functions; `web/app/src/routes/api/*` are thin wrappers around them. The core is `PrimeBridge` (`src/prime-bridge.ts`): one instance per process (enforced by `singleton.ts`) holding sessions, 500-frame ring buffers per session for SSE replay, pending-dialog promises with 60s timeout, and kernel readiness.
+## The adapter boundary
 
-`src/event-mapper.ts` translates engine `AgentSessionEvent`s into protocol events. Tool names become PascalCase frame types (`tool-IPython`, `tool-Bash`, `tool-Edit`). Presentation state (plans, artifacts) persists via `managed-plan-presentations.ts` and `prime-agent-presentation.ts`.
+`web/server` is the only package allowed to import `prime-agent`. Its responsibilities:
 
-### 4. Engine: `packages/coding-agent`
+| Module | Role |
+| --- | --- |
+| `web/server/src/prime-bridge.ts` | `PrimeBridge` class: per-session map, event dispatch to ring buffers + listeners, pending-dialog wiring, kernel readiness gate, presentation persistence, OpenUI prompt state |
+| `web/server/src/daemon-runtime.ts` | Connection factory: ensures the pinned daemon is running, validates the protocol identity, attaches `DaemonAgentConnection` with resident lifecycle |
+| `web/server/src/event-mapper.ts` | Pure functions `AgentConnectionEvent`/`AgentSessionEvent` → `ChatStreamEvent[]`; tool categorization; error envelopes; RLM tree computation; question normalization |
+| `web/server/src/prime-config.ts` | Process-wide config singletons: `AuthStorage`, `ModelRegistry`, per-cwd `SettingsManager`, `DefaultResourceLoader`, `ProjectRegistry` |
+| `web/server/src/handlers/*.ts` | 28 route handlers for chat, projects, workspace, providers, settings, health |
 
-The vendored Prime Agent release. `createAgentSession({cwd})` builds an `AgentSession` from `src/core/agent-session.ts`, wiring tools (`src/core/tools/`), skills, extensions, MCP clients, and the model registry. Sessions persist as JSONL transcripts through `SessionManager` (`src/core/session-manager.ts`). The IPython subsystem (`src/core/kernel/`) boots a Jupyter kernel in worker processes.
+Both long-lived singletons (`PrimeBridge`, `PrimeConfig`) are pinned on `globalThis` (`web/server/src/singleton.ts`, `web/server/src/prime-config.ts`) so Vite SSR module restarts during development do not drop live sessions, dialog promises, or NDJSON subscriptions.
 
-### 5. Python runtime: `prime-agent-runtime/`
-
-Kernel-side shim (`src/rlm/harness.py`, `skill.py`, `mcp.py`) that lets recursive subagents execute inside the Jupyter kernel. Installed into the kernel venv by `scripts/setup-kernel-venv.sh`.
-
-## Two front doors, one runtime
+### Session lifecycle
 
 ```mermaid
-graph LR
-    TUI["TUI (packages/tui)"] -->|"in-process"| AC["AgentConnection seam"]
-    Daemon["Daemon (modes/daemon)"] -->|"RPC socket"| AC
-    WebSrv["web/server PrimeBridge"] -->|"createAgentSession in-process"| Runtime["AgentSession runtime"]
-    AC --> Runtime
+sequenceDiagram
+    participant B as Browser
+    participant H as web/server handlers
+    participant P as PrimeBridge
+    participant D as prime-agent daemon
+    participant M as Event mapper
+
+    B->>H: POST /api/chat/new {cwd}
+    H->>P: createSession(cwd)
+    P->>D: ensureFleetDaemonRunning + request create (resident)
+    D-->>P: SessionSummary
+    P->>D: DaemonAgentConnection.attach(sessionId)
+    D-->>P: connection ready
+    P-->>H: BridgeSession {sessionId}
+    H-->>B: {sessionId}
+
+    B->>H: POST /api/chat {sessionId, message}
+    H->>P: prompt(sessionId, message)
+    P->>D: connection.prompt
+    D-->>P: AgentConnectionEvent stream
+    P->>M: mapAgentConnectionEvent(state, event)
+    M-->>P: ChatStreamEvent[]
+    P->>P: ringBuffer.push + listeners
+    P-->>H: frames via addEventListener
+    H-->>B: NDJSON frames (delta/tool/done)
 ```
 
-Terminal clients reach the runtime through `AgentConnection` (see `CONTEXT.md` for the connection-seam language). The web path skips the daemon and binds sessions directly in-process; the ARCHITECTURE doc lists this as a known gap ("No daemon-backed attach").
+The daemon socket is shared with the CLI (`defaultDaemonSocketPath()`). Before attaching, `daemon-runtime.ts` probes the socket and only accepts a daemon whose hello reports the exact `DAEMON_PROTOCOL_NAME@DAEMON_PROTOCOL_VERSION` of the pinned runtime; a foreign daemon is refused with a clear error rather than misused.
 
-## Data flow of a turn
+### Engine sessions vs Fleet projects
 
-1. Browser POSTs user text to `/api/chat`; handler calls `session.prompt(...)`.
-2. Engine streams `AgentSessionEvent`s; `event-mapper.ts` converts each to zero or more `ChatStreamEvent` frames.
-3. Frames go back over the POST response as NDJSON and land in the session ring buffer.
-4. Browser reducer applies frames to message state; tool parts render as cards.
-5. Out-of-turn events (questions from `confirm/select/input` dialogs, status) arrive via SSE with ring-buffer replay using `Last-Event-ID`.
-6. Transcript writes happen engine-side to JSONL; resume re-reads them via `SessionManager`.
+Prime Agent owns session transcripts as JSONL under `~/.prime/agent/sessions/` (or a cwd-scoped session dir). Fleet layers a **project registry** on top: `web/server/src/project-registry.ts` persists `~/.prime/agent/fleet-projects.json` mapping opaque `ProjectId`s to canonical paths and session assignments. The browser never sees real paths except as display labels; directory browsing uses expiring 10-minute tokens.
 
-## Cross-cutting systems
+## The runtime pin
 
-- **Providers and models**: `packages/ai` normalizes ~20 providers behind streaming interfaces; `ModelRegistry` (`src/core/model-registry.ts`) aggregates catalogs including custom OpenAI-compatible endpoints.
-- **Skills**: markdown files with executable blocks loaded by `src/core/skills.ts`.
-- **Extensions**: JS modules hooking the agent loop, loaded by `src/core/extensions/loader.ts`.
-- **MCP**: client integration under `src/core/mcp/`.
-- **Refinement**: `/refine` self-improvement workflow under `src/core/refinement/`.
+The engine is consumed exactly as distributed upstream. `PRIME_AGENT_RUNTIME.json` records the tarball URL and SHA-256; `scripts/check-prime-agent-runtime.mjs` verifies the manifest against `package-lock.json` and `web/pnpm-lock.yaml` and runs first inside `npm run check`. `web/server/src/daemon-runtime.ts` spawns the pinned CLI bundle (`node .../prime-agent/dist/bundle/cli.js --mode daemon --daemon-socket ...`) when no compatible daemon is listening.
 
-Details live on the package pages: [packages](packages).
+## Presentation state
 
-## Key source files
+Beyond raw messages, Fleet keeps a per-session **presentation** (`PrimeAgentSessionPresentation` in `web/protocol/src/chat-protocol.ts`): user bash history, RLM child tree, `/refine` refinements, goals, artifact runs, and the controlled reasoning summary. `web/server/src/prime-agent-presentation.ts` persists it next to each transcript as `session-artifacts/<sessionId>/presentation.json` with atomic temp-file writes, and the event mapper rebuilds it from cold transcripts on hydration. Raw `thinking_delta` text is deliberately excluded from every persistence and rendering path; the contract is documented in `web/docs/architecture/fleet-adapter-contract-v1.md`.
 
-| File | Purpose |
-| --- | --- |
-| `web/app/ARCHITECTURE.md` | Authoritative web-stack architecture doc |
-| `web/server/src/prime-bridge.ts` | Session bridge singleton, ring buffers, dialogs |
-| `web/server/src/event-mapper.ts` | Pure event translation layer |
-| `web/protocol/src/chat-protocol.ts` | Wire contract shared by browser and server |
-| `packages/coding-agent/src/core/agent-session.ts` | Engine session orchestration |
-| `packages/agent/src/agent-loop.ts` | Core LLM agentic loop |
-| `CONTEXT.md` | Connection-seam language rules |
+## Where things live
 
-## Related pages
-
-- [Web app](packages--web-app), [Web server](packages--web-server) — layer details
-- [Streaming chat](features--streaming-chat) — the wire protocol in depth
-- [Daemon](packages--coding-agent--daemon) — the RPC alternative path
+- Wire contract and zod schemas: [Web protocol](packages--web-protocol)
+- HTTP endpoint reference: [Web API](api--web-api)
+- Daemon protocol compatibility rules: [Daemon protocol](api--daemon-protocol)
+- Browser state management: [Streaming chat](features--streaming-chat)
+- Component layer: [Web design](packages--web-design)

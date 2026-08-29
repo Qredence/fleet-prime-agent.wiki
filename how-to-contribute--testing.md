@@ -1,92 +1,100 @@
 # Testing
 
-Active contributors: Mario Zechner, kt, Zachary BENSALEM
+Active contributors: Mario Zechner, kt, Zachary BENSALEM, Armin Ronacher
 
-What test layers exist, the exact command for each, and the conventions that keep them hermetic.
+What tests exist, how they run, and the rules that keep them deterministic. Verification commands that ship with `npm run check` are covered in [Development workflow](how-to-contribute--development-workflow); architecture-level conventions in [Patterns and conventions](how-to-contribute--patterns-and-conventions).
 
-## The one rule first
+## Frameworks
 
-`npm run check` does NOT run tests. It is lint + types + static contract checks only. Running tests is a separate, explicit step. Also: NEVER run `npm test`, `npm run dev`, or `npm run build` at the repo root — the root `test` script fans out to every workspace including vendored packages and is not the supported local loop. Run specific tests from the package they live in.
+- **Vitest 4** everywhere in the `web/` workspace. `web/server` runs in a `node` environment (`web/server/vitest.config.ts`, includes `src/**/*.{test,spec}.ts`). `web/app` runs in `happy-dom` with `@vitejs/plugin-react`, tsconfig path aliases, and v8 coverage (`web/app/vitest.config.ts`, includes `.ts` and `.tsx`).
+- **Playwright** for e2e smoke in `web/app/playwright/` (`web/app/playwright.config.ts`): a single Chromium project, `workers: 1`, `fullyParallel: false`, base URL `http://127.0.0.1:3000` (override with `PLAYWRIGHT_BASE_URL`), 2 retries and `forbidOnly` in CI. The `webServer` block boots `pnpm run dev` if nothing is listening, and reuses an existing dev server outside CI.
 
-## Engine packages (vendored)
+## Inventory
 
-All engine suites are vitest except `packages/tui`, which uses `node --test`.
+### `web/server` — 25 files in `web/server/src/__tests__/`
 
-| Layer | Command (run from the package directory) |
+The adapter test bed. Highlights:
+
+| File | What it covers |
 | --- | --- |
-| Single file | `npx tsx ../../node_modules/vitest/dist/cli.js --run test/specific.test.ts` |
-| Whole package | `npm test` inside `packages/agent`, `packages/ai`, or `packages/coding-agent` |
-| TUI | `npm test` inside `packages/tui` (`node --test --import tsx test/*.test.ts`) |
-| coding-agent CI lane | `npm run test:ci` (excludes the process suite) |
-| Process suite | `npm run test:process` (single file `test/daemon-supervisor-process.test.ts`) |
-| Process stress (nightly) | `npm run test:process-stress` with `PRIME_AGENT_STRESS_WORKERS=10` |
-| Kernel-heavy ACP/state tests | `npm run test:kernel` |
+| `event-mapper.test.ts` | The adapter parity suite: ~53k characters mapping upstream `AgentConnectionEvent` / `AgentSessionEvent` streams to `ChatStreamEvent` frames, including the controlled `reasoning-summary-v1` behavior and cold-hydration regressions. This is the ledger behind `web/docs/architecture/fleet-adapter-contract-v1.md`. |
+| `prime-bridge.test.ts` | Bridge lifecycle: session create/resume/switch, dispatch to listeners and ring buffers, `PRIME_BRIDGE_DEBUG` traces, kernel gate state. |
+| `daemon-runtime.test.ts` | Daemon probing and startup: protocol identity matching (`DAEMON_PROTOCOL_NAME@VERSION`), incompatible-daemon rejection, socket lease behavior. |
+| `fleet-contract.test.ts` | Wire contract: `FleetErrorEnvelope` codes, attachment limits from `web/protocol/src/fleet-contract.ts`. |
+| Handler tests | `chat.test.ts`, `chat-start-id.test.ts`, `chat-attachments-handler.test.ts`, `chat-providers*.test.ts`, `chat-settings-handler.test.ts`, `chat-models-discover.test.ts`, `workspace-*.test.ts` (browse, file, root, tree), `session-list-handlers.test.ts`. |
+| Support tests | `sse-replay.test.ts` (ring buffer overflow → `resync-required`), `pending-dialogs.test.ts` (60s dialog timeout), `openui-artifact.test.ts` (sanitizer + CSP), `managed-attachments.test.ts`, `project-registry.test.ts`, `custom-provider-store.test.ts`, `session-manager.test.ts`, `prime-config.test.ts`. |
 
-Notes:
+### `web/app` — 20 files in `web/app/src/lib/pi/`
 
-- The coding-agent `test:ci` script first runs `tsx src/core/kernel/bootstrap-cli.ts`, so kernel lanes need Python tooling available locally; plain vitest file runs do too when the touched code reaches the kernel.
-- If you create or modify a test file you MUST run that exact file and iterate until it passes.
+Browser-side state and hooks: `chat-stream-state.test.ts` (the NDJSON reducer, including capability fallback and terminal sanitization), `use-pi-chat-messaging.test.tsx`, `use-chat-view.test.ts`, `slash-commands.test.ts`, `plan-parser.test.ts` / `plan-state.test.ts` / `plan-presentation.test.ts`, `chat-queries.test.tsx`, `chat-helpers.test.ts`, `chat-runtime-url.test.ts`, `pending-attachment-lifecycle.test.ts`, `prime-agent-artifacts.test.ts`, `session-sidebar.test.tsx` / `session-sidebar-model.test.ts`, `workspace-panel.test.tsx`, `workspace-suggestions.test.ts`, `beui-tool-normalizer.test.ts`, `session-insights-panel.test.tsx`, plus regression suites (`react-doctor-regressions.test.tsx`, `review-regressions.test.tsx`).
 
-## Faux provider harness
+### `web/design` — contract checks without a browser
 
-Engine session-level tests never talk to real providers. `packages/coding-agent/test/suite/harness.ts` wires an `AgentSession` to a registered faux provider (`registerFauxProvider` from `@earendil-works/pi-ai`) with scripted response steps, a temp-dir `SessionManager`, `SettingsManager`, model registry, and optional extension factories. Helpers like `getUserTexts` / `getAssistantTexts` assert on transcript contents. Rules:
+`web/design/scripts/` holds render-contract checks driven by `tsx` and `happy-dom` (no Playwright). They run via the design package's `check:*` scripts and are part of `npm run check:rendering` at the root:
 
-- No real provider APIs, no real API keys, no paid tokens — ever.
-- New session-behavior tests go under `packages/coding-agent/test/suite/` and build on this harness.
+| Script | Package script |
+| --- | --- |
+| `message-turn-identity-check.tsx` | `check:message-identities` |
+| `openui-render-check.tsx` (+ `generate-openui-contract.ts`) | `check:openui` |
+| `component-contract-check.ts` | `check:components` |
+| `agent-plan-contract-check.ts` | `check:agent-plan-contract` |
 
-## Regression conventions
+`check:rendering` at the root runs `check:message-identities` and `check:openui`; the workspace script `check:rendering` in `web/package.json` additionally runs `check:components` and `check:agent-plan-contract`.
 
-Issue-specific regressions live in `packages/coding-agent/test/suite/regressions/` named `<issue-number>-<short-slug>.test.ts` (for example `3317-network-connection-lost-retry.test.ts`). One issue, one focused test file.
+### e2e smoke
 
-## Web workspace (vitest + testing-library)
+- `web/app/playwright/smoke.spec.ts` — chat shell boots, composer accepts input, submitting a message fires `POST /api/chat` or degrades to an error toast when CI has no kernel.
+- `web/app/playwright/workspace-file-tree.spec.ts` — workspace file tree rendering.
 
-Web unit/integration tests colocate with sources as `*.test.ts(x)`:
+These are not part of `npm run check` or CI's default gate; run them locally with `pnpm --dir web --filter @prime-agent/web exec playwright test` or `cd web/app && pnpm exec playwright test` (`test:e2e` script).
 
-| Workspace | Config | Command |
-| --- | --- | --- |
-| `web/app` (`@prime-agent/web`) | `web/app/vitest.config.ts` — `happy-dom`, globals on, includes `src/**/*.{test,spec}.{ts,tsx}`, v8 coverage | `pnpm --dir web --filter @prime-agent/web test` |
-| `web/server` (`@prime-agent/web-server`) | `web/server/vitest.config.ts` — node environment, includes `src/**/*.{test,spec}.ts` | `pnpm --dir web --filter @prime-agent/web-server test` |
+## Test doubles: no real providers
 
-Conventions:
+`AGENTS.md` requires the web server's deterministic test doubles for adapter tests: never real provider APIs, real API keys, or paid tokens.
 
-- React hook/component tests use `@testing-library/react` (`renderHook`, `act`); see `web/app/src/lib/pi/chat-queries.test.tsx` for the pattern.
-- Server-side handler tests exercise pure `Request -> Response` functions against a bridge configured for tests; `web/server/src/__tests__/prime-bridge.test.ts` shows the kernel-readiness and replay patterns.
-- All web workspaces at once: `pnpm --dir web test` (this is what CI's `Test (web)` job runs via the root alias `npm run test:web`).
+- `web/server/src/connection-runtime.ts` — `runtimeHostFor(session)` wraps a real `AgentSession` in a no-op `AgentSessionRuntime`, so `InProcessAgentConnection` can be exercised without the runtime factory.
+- `web/server/src/in-process-test-connection.ts` — `createInProcessTestAgentConnection` builds an in-process session (auth storage, session services, telemetry disabled) without starting a user daemon or hitting a provider.
+- `web/server/src/singleton.ts` — `setBridgeForTests` / `resetBridgeForTests` swap the `globalThis`-pinned `PrimeBridge` instance per test.
+- `web/server/src/__tests__/prime-bridge.test.ts` passes a stub `connectionFactory` so bridge tests never touch a live daemon.
 
-## Playwright e2e
+Provider-facing handlers are tested against these doubles or against fixture registries (`web/server/src/custom-provider-store.ts` writes models.json state into a temp directory in tests).
 
-Configured in `web/app/playwright.config.ts`: single Chromium project, workers 1, baseURL `http://127.0.0.1:3000` (override with `PLAYWRIGHT_BASE_URL`), retries 2 in CI. The `webServer` block boots `pnpm run dev` if nothing answers on port 3000, reusing an existing server locally.
+## How to run
+
+Run tests from the package root, not the repo root:
 
 ```bash
-cd web/app && pnpm exec playwright test          # whole smoke suite
-pnpm exec playwright test -g "composer"          # by title substring
-PRIME_REAL_ACCEPTANCE=1 pnpm exec playwright test -g "provider-backed"
+# One file
+cd web/server && pnpm exec vitest run src/__tests__/prime-bridge.test.ts
+cd web/app && pnpm exec vitest run src/lib/pi/chat-stream-state.test.ts
+
+# Watch mode
+cd web/server && pnpm exec vitest
+
+# All tests in a workspace
+pnpm --dir web --filter @prime-agent/web-server test
+pnpm --dir web --filter @prime-agent/web test
+
+# Everything web
+npm run test:web        # root convenience: pnpm --dir web test
+npm run test            # same thing
+
+# e2e smoke (needs Chromium: pnpm --dir web --filter @prime-agent/web exec playwright install)
+cd web/app && pnpm exec playwright test
 ```
 
-The specs live in `web/app/playwright/smoke.spec.ts` and double as behavioral specs: welcome-state layout geometry, NDJSON turn streaming with mocked `/api/chat` routes, structured tool traces (terminal state caps, safe-source sanitization), sidebar/settings dialogs, slash and workspace-reference menus. Most tests mock API responses, so no engine or kernel is needed; one live acceptance test gates itself behind `PRIME_REAL_ACCEPTANCE=1` and requires local provider credentials.
+There are no root-level unit tests; the root `test` script delegates to the web workspace. CI runs `web/app` and `web/server` as separate jobs with junit output (see [Development workflow](how-to-contribute--development-workflow)).
 
-## Rendering contract checks as executable specs
+## Rules from `AGENTS.md`
 
-These checks fail the build when UI behavior or generated contracts drift; treat them as specs with teeth (see [Tooling](how-to-contribute--tooling) for pipeline placement):
+- If you create or modify a test file, you MUST run that test file and iterate until it passes.
+- When writing tests, run them, identify issues in either the test or implementation, and iterate until fixed.
+- `npm run check` does not run tests; run them explicitly.
+- Use the deterministic test doubles above. Do not use real provider APIs, real API keys, or paid tokens.
 
-- `check:message-identities` (`web/design/scripts/message-turn-identity-check.tsx`) type-renders legacy flat props of `UserTurn` / `AssistantTurn` so package consumers keep source compatibility.
-- `check:openui` regenerates `web/protocol/src/openui-signatures.ts` and `openui-schema.generated.json` from the OpenUI library definition (`--check` mode fails on diff), then renders the library headlessly.
-- `check:components` and `check:agent-plan-contract` assert component-contract and plan-presentation invariants.
+## See also
 
-Run from the repo root with `npm run check:rendering`, or individually through pnpm filters.
-
-## Writing tests for upstream-sync adapter changes
-
-When a sync touches adapter-consumed surface:
-
-1. Read `node scripts/sync-upstream.mjs --report <tag>` output to identify changed exports and daemon constants.
-2. Add or update mapper/reducer tests proving old frames still validate and any new optional frames round-trip: `web/server/src/__tests__/event-mapper.test.ts` (server side) and `web/app/src/lib/pi/chat-stream-state.test.ts` (client reducer side) are the canonical homes.
-3. For capability-gated features, mirror the existing pattern: capability absent -> fallback path asserted; capability present -> new behavior asserted.
-4. Run both web suites plus the affected engine package's tests before marking the sync PR ready.
-
-## Related pages
-
-- [Contributing](how-to-contribute) — definition of done
-- [Debugging](how-to-contribute--debugging) — what to do when tests fail for environmental reasons
-- [Tooling](how-to-contribute--tooling) — the check pipeline around the tests
-- [coding-agent](packages--coding-agent) — package internals
+- [Patterns and conventions](how-to-contribute--patterns-and-conventions) — testing conventions and contract-test rationale
+- [Debugging](how-to-contribute--debugging) — for failures that are not test failures
+- [Web API](api--web-api) — endpoints the handler tests exercise
+- [Streaming chat](features--streaming-chat) — the reducer and mapper under test

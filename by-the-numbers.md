@@ -1,140 +1,119 @@
-# By the Numbers
+# By the numbers
 
-Data collected on 2026-08-25. All figures measured directly from the working tree and `git log` of `/Volumes/SSD-T7/qredence-environnement/fleet-prime-agent/prime-agent`; build artifacts (`dist/`, `release/`, `.claude/` worktrees, `node_modules`) are excluded from every count below. Narrative context lives in [lore.md](lore); how the pieces fit together is in [overview/architecture.md](overview--architecture).
-
-## Headline
-
-- Total commits: **4,642**
-- TypeScript/TSX source (excluding `*.gen.ts`): **1,362 files, 426,725 lines**
-- Python shim (`prime-agent-runtime/`): **10 files, 4,446 lines**
-- Release tags: **55**, from `v0.0.1-demo.1` (2026-05-14) to `v0.8.0` (2026-08-21)
-- Pinned upstream: PrimeIntellect-ai/prime-agent `v0.8.0` (`UPSTREAM` manifest, sha `8d7deeab5861`)
+Data collected on Aug 29, 2026. A snapshot of size, activity, bot attribution, and complexity for Qredence/fleet-prime-agent, measured on `origin/main` at HEAD `135138f5a`. All counts come from git and the working tree. Unless noted, line counts cover tracked source under `web/`, `packages/`, and `scripts/`, excluding `node_modules`, build output, lockfiles, and the generated `web/app/src/routeTree.gen.ts` (656 lines).
 
 ## Size
 
 ### Lines of code by language
 
-| Language | Where | Files | Lines |
-|---|---|---|---|
-| TypeScript/TSX (excl. `*.gen.ts`) | whole repo | 1,362 | 426,725 |
-| of which vendored engine | `packages/ai`, `packages/agent`, `packages/tui`, `packages/coding-agent` | 945 | 360,354 |
-| of which fleet web | `web/app`, `web/design`, `web/server`, `web/protocol` | 411 | 65,306 |
-| Python | `prime-agent-runtime/` | 10 | 4,446 |
-| JavaScript/Bash automation | `scripts/` (20 files), `install.sh`, `fleet-prime.sh` | 22 | 4,940 |
-| CSS | `web/app`, `web/design` | 5 | 533 |
+| Language | Files | Lines |
+| --- | --- | --- |
+| TypeScript (`.ts`) | 235 | 32,947 |
+| TSX (`.tsx`) | 198 | 40,478 |
+| Node scripts (`.mjs`) | 16 | 3,900 |
+| CSS (`.css`) | 4 | 532 |
+| Shell (`.sh`) | 3 | 229 |
+| **Total** | **456** | **78,086** |
 
-Per-area breakdown of the TypeScript (area-wide, tests included):
+```mermaid
+xychart-beta
+    title "Lines of tracked source by language (web, packages, scripts)"
+    x-axis ["tsx", "ts", "mjs", "css", "sh"]
+    y-axis "lines" 0 --> 45000
+    bar [40478, 32947, 3900, 532, 229]
+```
 
-| Area | Files | Lines |
-|---|---|---|
-| `packages/coding-agent` | 729 | 270,388 |
-| `packages/ai` | 135 | 55,926 |
-| `web/design` | 242 | 42,321 |
-| `packages/tui` | 70 | 28,512 |
-| `web/app` | 83 | 9,860 |
-| `web/server` | 70 | 9,467 |
-| `packages/agent` | 11 | 5,528 |
-| `web/protocol` | 16 | 3,658 |
+### Source vs test files
 
-The engine dominates raw volume, but almost all of it is verbatim-vendored (see `UPSTREAM`). Fleet-owned churn concentrates in `web/` — see [Activity](#activity).
+Of the 456 files above, 45 are unit test files (`*.test.ts` / `*.test.tsx`, 8,858 lines) and 411 are non-test source (69,228 lines). Two Playwright e2e specs under `web/app/playwright/` (709 lines) are included in the `.ts` totals and counted as source. The repo tracks 528 files overall, the remainder being configs, docs, workflows, and JSON fixtures.
 
-### Source vs test vs config
+| Package | Test files | Notes |
+| --- | --- | --- |
+| `web/app` | 20 | plus 2 Playwright specs (smoke, workspace-file-tree) |
+| `web/server` | 25 | includes the 1,581-line event-mapper suite |
+| `web/design` | 0 | contract-check scripts run instead (`scripts/*-check`) |
+| `web/protocol` | 0 | zod schemas act as the contract |
+| `packages/fleet-prime` | 0 | thin launcher, 44-line bin |
 
-| Category | Count | Method |
-|---|---|---|
-| TS/TSX, non-test | 844 | not matching `*.test.*`/`*.spec.*` and outside `test(s)/`, `__tests__/` |
-| TS/TSX tests | 518 | filename pattern (481) or located in a test directory |
-| — of which `packages/coding-agent/test/` | 356 | |
-| — of which under `web/` | 36 | |
-| Python (src + test) | 10 | 5 modules in `prime-agent-runtime/src/rlm/`, 5 test files |
-| Config-like files | 283 | `json`/`yaml`/`yml`/`toml`/`jsonc`, excluding `node_modules` and `package-lock.json` |
+### Package count
 
-Roughly **38% of all TypeScript is test code**, and the single most-changed path of the last 90 days is a test directory.
-
-### Packages
-
-- npm workspace (root `package.json`): **8 members** — the four vendored engine packages published as `@earendil-works/pi-*` (`pi-ai`, `pi-agent-core`, `pi-tui`, `pi-coding-agent`) plus four example-extension packages under `packages/coding-agent/examples/extensions/`.
-- pnpm workspace (`web/pnpm-workspace.yaml`): **4 packages with manifests** — `@prime-agent/web`, `@prime-agent/web-design`, `@prime-agent/web-server`, `@prime-agent/web-protocol` (the config also declares a `video` entry). The web packages link the engine via pnpm `link:` overrides back into `packages/`.
+5 packages total: 1 in the root npm workspace (`packages/fleet-prime`) and 4 in the `web/` pnpm workspace (`app`, `design`, `protocol`, `server`).
 
 ## Activity
 
-### Commits per week (trailing 12 weeks)
+### Commits per month
+
+4,665 commits on `origin/main`, from 2025-08 through 2026-08. Note that the repo carries upstream-derived history (pi-mono, then PrimeIntellect prime-agent) through Jul 2026; only the last 185 commits (since 2026-08-10) are Qredence Fleet work.
 
 ```mermaid
----
-config:
-  theme: neutral
----
 xychart-beta
-    title "Commits per ISO week (week beginning date)"
-    x-axis ["Jun 1", "Jun 8", "Jun 15", "Jun 22", "Jun 29", "Jul 6", "Jul 13", "Jul 20", "Jul 27", "Aug 3", "Aug 10", "Aug 17"]
-    y-axis "Commits" 0 --> 120
-    bar [18, 48, 35, 50, 39, 57, 72, 35, 24, 56, 101, 56]
+    title "Commits per month, full history on origin/main"
+    x-axis ["2025-08", "2025-09", "2025-10", "2025-11", "2025-12", "2026-01", "2026-02", "2026-03", "2026-04", "2026-05", "2026-06", "2026-07", "2026-08"]
+    y-axis "commits" 0 --> 1300
+    bar [85, 53, 129, 280, 872, 1224, 377, 418, 456, 146, 184, 192, 249]
 ```
 
-About **596 commits** landed in the trailing window (plus 5 in the current partial week). The peak week, beginning 2026-08-10 (101 commits), is the one that merged the fleet web frontend, killed `InteractiveModeLocalSessionHost`, and bumped the daemon protocol to v8 — see [lore.md](lore).
+| Period | Commits |
+| --- | --- |
+| Full history | 4,665 |
+| Last 90 days (since 2026-05-31) | 625 |
+| Qredence Fleet era (since 2026-08-10) | 185 |
 
-### Churn hotspots (last 90 days)
+### Churn hotspots, last 90 days
 
-Files touched per directory across `git log --since="90 days ago" --name-only`:
+Files under `web/`, `packages/`, `scripts/`, ranked by lines added. The vendored engine packages deleted on 2026-08-27 and lockfiles are excluded so the surviving codebase shows through; see the note below.
 
-| Directory | File touches |
-|---|---|
-| `packages/coding-agent/test` | 1,115 |
-| `packages/coding-agent/src/core` | 420 |
-| `packages/coding-agent` (top-level files) | 313 |
-| `packages/coding-agent/src/modes/daemon` | 287 |
-| `packages/coding-agent/src/modes/interactive/components` | 254 |
-| `packages/coding-agent/src/modes/interactive` | 163 |
-| `web/app/src/lib/pi` | 161 |
-| `packages/coding-agent/src/modes/agent-connection` | 161 |
-| `packages/coding-agent/docs` | 160 |
-| `packages/coding-agent/test/suite/regressions` | 156 |
+| File | Added | Deleted |
+| --- | --- | --- |
+| `web/design/src/components/fleet-pi/session-sidebar.tsx` | 2,496 | 392 |
+| `web/server/src/prime-bridge.ts` | 2,416 | 1,013 |
+| `web/server/src/event-mapper.ts` | 2,095 | 233 |
+| `web/server/src/__tests__/event-mapper.test.ts` | 1,664 | 83 |
+| `web/design/src/components/agents/ai-sidebar.tsx` | 1,287 | 222 |
+| `web/design/src/components/motion/animated-sidebar.tsx` | 1,217 | 54 |
+| `web/protocol/src/openui-schema.generated.json` | 1,071 | 4 |
+| `web/protocol/src/openui-signatures.ts` | 912 | 7 |
+| `web/app/src/lib/pi/use-pi-chat.ts` | 858 | 117 |
+| `web/server/src/__tests__/prime-bridge.test.ts` | 790 | 87 |
 
-Two stories in one table: the daemon/agent-connection seam was rebuilt in August (the ADR-driven host removal), and regression tests accumulate fastest of anything — `test/suite/regressions/` alone saw 156 touches. The hottest fleet path is `web/app/src/lib/pi`, the adapter layer that maps engine events to the web UI.
+The session-sidebar row merges the `fleet/` and `fleet-pi/` paths across the 2026-08-21 namespace fold (rename commits report 0/0 in raw numstat). Aug 2026 churn is dominated by the de-vendor migration regardless: commit `b31d4d8a5` alone touched 1,184 files with +3,970 / -399,684 lines. Without the exclusion above, the entire top-10 churn list would be deleted engine files (e.g. `packages/coding-agent/src/core/agent-session.ts` at +13,139 / -17,626).
 
-### Bot-attributed commits (lower bound on AI-assisted work)
+## Bot-attributed commits
 
-| Measure | Commits | Share of 4,642 |
-|---|---|---|
-| Authored by `github-actions[bot]` (91) or `dependabot[bot]` (41) | 132 | 2.8% |
-| Carry a `Co-authored-by:` trailer | 170 | 3.7% |
-| Union of the two | 261 | 5.6% |
+| Measure | Count | Share of 4,665 |
+| --- | --- | --- |
+| Commits with a `Co-authored-by:` line mentioning `[bot]` | 42 | 0.9% |
+| Commits authored by any `[bot]` identity | 132 | 2.8% |
+| Authored by `github-actions[bot]` (upstream-era contributor approvals, 2026-01-18 to 2026-05-04) | 91 | 1.9% |
+| Authored by `dependabot[bot]` (2026-06-01 to 2026-08-23) | 41 | 0.9% |
 
-This is a **lower bound** on AI-assisted work: it captures only commits where tooling left a formal trace (bot authorship or an explicit trailer). Human-assisted-by-AI commits leave no such marker.
+Of the 42 co-authored commits, 41 are dependabot's own and 1 carries a `coderabbitai[bot]` trailer (PR #76, 2026-08-25). These counts are a lower bound: commits produced with inline AI tooling leave no machine-readable trace. The only explicit AI marker in use is the `codex:` subject prefix, found on 14 commits (see [Fun facts](fun-facts)).
 
 ## Complexity
 
-### Average file size by major directory (source trees only, tests excluded)
+### Largest source files (non-test)
 
-| Directory | Files | Lines | Avg lines/file |
-|---|---|---|---|
-| `packages/ai/src` | 52 | 35,986 | 692 |
-| `packages/tui/src` | 32 | 14,635 | 457 |
-| `packages/coding-agent/src` | 278 | 121,391 | 436 |
-| `web/design/src` | 237 | 41,487 | 175 |
-| `web/server/src` | 69 | 9,458 | 137 |
-| `web/app/src` | 79 | 9,241 | 116 |
+| File | Lines |
+| --- | --- |
+| `web/design/src/components/fleet-pi/session-sidebar.tsx` | 2,104 (71,315 bytes, largest source file in the repo) |
+| `web/server/src/event-mapper.ts` | 1,862 |
+| `web/server/src/prime-bridge.ts` | 1,403 |
+| `web/design/src/components/motion/animated-sidebar.tsx` | 1,163 |
+| `web/design/src/components/agents/ai-sidebar.tsx` | 1,065 |
+| `web/protocol/src/openui-signatures.ts` | 1,009 |
+| `web/design/src/components/openui/openui-library.tsx` | 951 |
+| `scripts/edit-tool-stats.mjs` | 834 |
 
-Engine code runs 3-6x denser than fleet web code — provider adapters and session cores grow long files, while the web side favors small components.
+### Largest test files
 
-### Ten largest TypeScript files
+| File | Lines |
+| --- | --- |
+| `web/server/src/__tests__/event-mapper.test.ts` | 1,581 (52,862 bytes) |
+| `web/server/src/__tests__/prime-bridge.test.ts` | 703 |
+| `web/app/src/lib/pi/use-pi-chat-messaging.test.tsx` | 630 |
+| `web/app/src/lib/pi/chat-stream-state.test.ts` | 473 |
 
-| Lines | File |
-|---|---|
-| 22,331 | `packages/ai/src/models.generated.ts` (generated model catalog) |
-| 11,748 | `packages/coding-agent/src/core/agent-session.ts` |
-| 10,356 | `packages/coding-agent/test/daemon-mode.test.ts` |
-| 10,031 | `packages/coding-agent/src/modes/interactive/interactive-mode.ts` |
-| 7,262 | `packages/coding-agent/src/modes/daemon/daemon-mode.ts` |
-| 5,527 | `packages/coding-agent/src/modes/daemon/daemon-supervisor.ts` |
-| 5,499 | `packages/coding-agent/test/interactive-mode-status.test.ts` |
-| 4,492 | `packages/coding-agent/test/agent-session-recursion.test.ts` |
-| 3,868 | `packages/coding-agent/test/daemon-supervisor-monitor.test.ts` |
-| 3,659 | `packages/tui/test/editor.test.ts` |
+## Related
 
-`models.generated.ts` leads but is machine-generated — the `UPSTREAM` manifest lists it under `generatedPaths` so upstream-sync verification ignores its drift. The largest handwritten file is the session core, `agent-session.ts`, at nearly 11,750 lines.
-
----
-
-Related: [overview/architecture.md](overview--architecture) · [overview/index.md](overview) · [packages/index.md](packages) · [lore.md](lore)
+- [Lore](lore): where the history numbers come from
+- [Fun facts](fun-facts): oddities behind these counts

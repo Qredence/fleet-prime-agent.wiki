@@ -1,26 +1,26 @@
 # Primitives
 
-Active contributors: Zachary BENSALEM, kt, Mario Zechner
+Active contributors: Zachary BENSALEM
 
-Primitives are the small types that appear in three or more subsystems and
-therefore pin the seams of the whole product: the engine's message type, the
-web protocol's frame union. Change one and the TUI transcript, the RPC/daemon
-surface, the adapter in `web/server`, the browser reducer in
-`web/app/src/lib/pi/chat-stream-state.ts`, and persisted transcripts all move
-together.
+Foundational domain types that appear across the protocol package, the adapter
+server, and the browser UI. These are the shapes every higher-level feature is
+built on: the frames that cross the HTTP wire, and the durable session state
+that panels and done frames carry around.
 
-| Primitive | Definition | One-liner |
-| --- | --- | --- |
-| [AgentMessage](primitives--agent-message) | `packages/agent/src/types.ts` (`Message \| CustomAgentMessages[...]`) | The engine conversation unit — user / assistant / toolResult plus custom roles — flowing TUI → RPC → web and persisting to JSONL transcripts. |
-| [ChatStreamEvent](primitives--chat-stream-event) | `web/protocol/src/chat-protocol.ts` | The browser-facing frame union produced by `web/server/src/event-mapper.ts`; consumed by the chat reducer and replayed over SSE. |
+The type definitions live in `web/protocol/src`. The server
+(`web/server/src/event-mapper.ts`, `web/server/src/prime-bridge.ts`) produces
+them; the browser (`web/app/src/lib/pi`, `web/design/src`) consumes them. The
+browser never imports `prime-agent` directly, so these primitives are the only
+shared vocabulary between the two sides.
 
-## How they relate
+| Page | Summary |
+| --- | --- |
+| [ChatStreamEvent](primitives--chat-stream-event) | The discriminated union of wire frames streamed over NDJSON turns and the SSE replay channel, plus the `ChatMessage`/`ChatMessagePart` model and zod validation. |
+| [Session presentation](primitives--session-presentation) | The `PrimeAgentSessionPresentation` type family: user Bash runs, RLM trees, refinements, goals, and artifact runs, persisted to `presentation.json`. |
 
-`AgentMessage` is the durable, engine-side truth (transcripts on disk,
-`buildSessionContext()`). `ChatStreamEvent` is its ephemeral projection onto
-the wire: `web/server/src/event-mapper.ts` maps engine events into frames, the
-browser folds frames back into `ChatMessage`s for rendering, and hydration
-re-derives messages from `AgentMessage`s when a session is loaded cold.
-The mapping rules live in each page; session-level behavior is in
-[sessions-and-branching](features--sessions-and-branching), streaming
-behavior in [streaming-chat](features--streaming-chat).
+## Related pages
+
+- [Web protocol package](packages--web-protocol) for the package that owns these types
+- [Web API](api--web-api) for the endpoints that emit and accept them
+- [Streaming chat](features--streaming-chat) for the browser-side transport and reducer
+- [Session presentation UX](features--session-presentation) for how the panels render this state

@@ -2,140 +2,137 @@
 
 Active contributors: Zachary BENSALEM
 
-A chat turn crosses four processes/layers: the browser composer, the TanStack
-Start route layer (`web/app/src/routes/api`), the adapter handlers and bridge
-(`web/server/src`), and the vendored engine session
-(`packages/coding-agent`). Frames travel on two channels with different jobs:
-NDJSON on the turn request, SSE for everything a tab must hear about outside
-its own request. Frame shapes are defined once in
-`web/protocol/src/chat-protocol.ts` (see
-[ChatStreamEvent](primitives--chat-stream-event)).
+A chat turn is one HTTP POST whose response body is a newline-delimited JSON stream, plus a separate server-sent events channel that carries everything that happens outside a turn and lets reconnecting clients catch up. The browser treats the NDJSON stream as authoritative while a turn is in flight, folds every frame through an idempotent reducer, and falls back to a full transcript refetch when the replay window overflows.
 
-## End-to-end turn flow
+## Purpose
+
+From the user's point of view: send a message, watch the assistant bubble grow token by token with tool cards interleaved, optionally interrupt (`Stop`), and keep the conversation correct through network drops, tab reloads, and session switches. Steering and follow-up messages typed mid-turn are queued server-side and the UI shows them in a queue badge until they run.
+
+## How it works
+
+### The NDJSON turn stream
+
+`POST /api/chat` (`web/server/src/handlers/chat.ts`, `handleChatPost`) validates the body with `ChatRequestSchema`, resolves or resumes the session through `PrimeBridge`, applies an optional model/thinking-level change, and returns `Content-Type: application/x-ndjson`. Every line is a `ChatStreamEvent` frame defined in `web/protocol/src/chat-protocol.ts`:
+
+| Frame | Meaning |
+| --- | --- |
+| `start` | First frame. Carries the assistant message id, `runId`, `sessionId`, optional `requestKind: "session-command"`, and `adapterCapabilities` (currently `reasoning-summary-v1`). |
+| `delta` | Appended assistant text for the current message. |
+| `tool` | A tool part upsert (input streaming, output, state change), keyed by `toolCallId`. |
+| `reasoning` / `payload` | Controlled reasoning presentation and structured payload parts (both gated on capabilities/identity). |
+| `state` | Activity signals (`agent_start`, `turn_start`, `tool_start`, `agent_settled`, ...). |
+| `queue` | Current steering and follow-up queue contents. |
+| `plan`, `compaction`, `retry` | Plan progress, context compaction phases, provider retry attempts. |
+| `done` | Terminal success frame with the full final `ChatMessage` and the session `presentation`. `sessionReset: true` marks a runtime re-attachment, not turn completion. |
+| `error` | Terminal failure frame. |
+
+The response stream does not generate frames itself. It subscribes to `bridge.addEventListener(...)` and mirrors every frame dispatched for the session, so what the client sees is exactly what also lands in the SSE ring buffer. Two special behaviors:
+
+- **`chooseChatStartId`** decides the `start` frame's message id. A queued steer/follow-up may continue the active assistant bubble only when the session is actually streaming, the mapper is in a run, and a `currentMessageId` exists; otherwise a fresh `crypto.randomUUID()` is used. This prevents a normal send after an interrupted run from reusing a stale in-flight id and overwriting an older turn's text.
+- **`streamingBehavior`** defaults to `"steer"` (`resolveChatStreamingBehavior`). The value is passed to `PrimeBridge.prompt`, which forwards it to `connection.promptAndWait` with `queueIfBusy: true`; the engine either admits the prompt into the running turn (steer) or queues it to run after the turn settles (followUp).
+- If the prompt settles but no terminal `done` reached the POST's own listener (e.g. the subscription was dropped during Vite HMR), the handler reconstructs a `done` frame from the canonical transcript via `bridge.getMessages` instead of leaving the browser streaming forever. A prompt rejection writes an `error` frame and closes.
+
+### The SSE channel and ring buffer
+
+`GET /api/chat/events?sessionId=` (`web/server/src/handlers/chat-events.ts`) is a `text/event-stream` response. Every dispatched frame is also pushed into a per-session `RingBuffer` (`web/server/src/ring-buffer.ts`, capacity 500) with a monotonically increasing `seq`; the SSE route writes `id: <seq>` on each event so clients can resume.
+
+- On connect the route always writes a `connected` frame with `adapterCapabilities`. The `start` frame of a turn is never ring-buffered by the POST path, so the SSE channel re-advertises capabilities for reconnecting clients that missed it.
+- `Last-Event-ID` (or a `lastEventId` query parameter, since `EventSource` only sends the header on native reconnects of the same instance) is the resume cursor. `replaySince` returns every entry with `seq` greater than the cursor.
+- If the cursor is older than the oldest retained entry, `replaySince` reports `overflowed: true` and the route writes a `state` frame with `agent_settled` / `message: "resync-required"`. The client then refetches `GET /api/chat/session` and rebuilds its transcript instead of trusting partial replay.
+- First-time connects (`lastEventId === 0`) replay the whole buffer but filter it: answered `tool-Question` events stay in the buffer without a terminal frame, so `shouldReplaySseEvent` (`web/server/src/sse-replay.ts`) only re-emits Question events whose `toolCallId` is still pending in the `PendingDialogRegistry`. Any client replaying mid-cursor gets everything unfiltered.
+- A 15-second `: heartbeat` comment keeps the connection alive; aborting the request clears the interval and the bridge listener.
+
+### Browser side
+
+`usePiChat` (`web/app/src/lib/pi/use-pi-chat.ts`) owns one `EventSource` per visible session with manual reconnect (2 s backoff after `onerror`). The SSE cursor is persisted in `sessionStorage` under `pi:sse:last-event-id:<sessionId>`; because a freshly created `EventSource` only sends `Last-Event-ID` on native reconnect, the hook also passes the stored cursor as a query parameter. While `status` is `"streaming"` or `"submitted"`, SSE frames are ignored except for `connected` (capability refresh), `presentation` (revision-gated update), and out-of-turn pushes; the in-flight NDJSON stream is authoritative.
+
+`sendMessage` in `use-pi-chat-messaging.ts` opens the turn:
+
+1. If no session exists yet, `ensureSession` lazily creates one (`POST /api/chat/new`), guarded by an in-flight promise so concurrent sends do not race.
+2. An optimistic user message is appended; on error it is removed.
+3. `chatClient.streamMessage` POSTs to `/api/chat` and pipes lines through `readChatStream` (`web/app/src/lib/pi/chat-fetch.ts`), which JSON-parses each line, zod-validates structural events (with a fast path for high-frequency `delta` frames), and warns on per-type sequence gaps.
+4. Each frame goes through `applyChatStreamEvent`, the reducer in `web/app/src/lib/pi/chat-stream-state.ts`.
+5. When the stream settles, `reconcileSession` refetches the canonical transcript and replaces the streamed state with it, but never with an empty snapshot while a live answer is visible.
+
+The reducer is idempotent by identity:
+
+- `start` opens a placeholder assistant bubble with the frame's id; `reconcileAssistantId` renames (or creates) that bubble once the mapper's real `messageId` arrives on `delta`/`tool` frames, so replayed or reordered frames cannot duplicate bubbles.
+- `delta` appends text to the tracked assistant id. `tool` and `payload` parts upsert by `toolCallId`; `reasoning` presentations upsert by message id, but only when `adapterCapabilities` advertises `reasoning-summary-v1`.
+- `done` replaces the in-flight bubble with the final message (carrying forward already-streamed reasoning/payload parts when the final body is empty), clears the queue, applies the terminal `presentation` if its revision is newer, and resets the tracked assistant id. `done` with `sessionReset: true` is dropped: it signals runtime re-attachment, not completion.
+- `thinking` frames from older adapters are ignored so raw provider reasoning never reaches the transcript.
+- `state`, `compaction`, and `retry` frames drive the composer's activity label (Working/Waiting/Thinking/Writing via `labelForState`).
+
+### Session reload
+
+Loading a session is history fetch plus SSE replay. `client.loadSession` (`GET /api/chat/session`) returns the canonical messages, plan presentations, and presentation; the hook hydrates them, then the session-scoped `EventSource` connects with the stored cursor and replays anything dispatched since. With no stored cursor, replay only re-surfaces still-pending dialogs, which is how a reloaded tab rediscovers an unanswered question.
 
 ```mermaid
 sequenceDiagram
-    participant U as User (composer)
-    participant C as web/app (use-pi-chat)
-    participant H as web/server handlers
-    participant B as PrimeBridge
-    participant S as AgentSession (engine)
-    participant RB as RingBuffer (500/session)
+    participant B as Browser (use-pi-chat)
+    participant S as Server (chat-events.ts)
+    participant R as RingBuffer(500)
+    participant P as PrimeBridge
+    participant E as Engine session
 
-    U->>C: submit text
-    C->>H: POST /api/chat/new (lazily, if no sessionId)
-    C->>H: POST /api/chat {message, model, attachments, streamingBehavior}
-    H->>B: prompt(sessionId, ...) after writing start frame
-    B->>S: session.prompt(..., queueIfBusy, resumeIfIdle)
-    S-->>B: AgentSessionEvent(s)
-    B->>RB: push(frame) + notify listeners
-    H-->>C: NDJSON frames (close on done/error)
-    C-->>U: reducer folds frames into transcript
-    Note over C,H: GET /api/chat/events (SSE) runs in parallel for out-of-turn pushes
+    B->>S: GET /api/chat/events?sessionId&lastEventId=42
+    S-->>B: connected (adapterCapabilities)
+    S->>R: replaySince(42)
+    alt cursor within window
+        R-->>S: entries seq > 42
+        S-->>B: id: 43..N frames
+    else overflow (oldest seq > 43)
+        R-->>S: overflowed: true
+        S-->>B: state agent_settled / resync-required
+        B->>S: GET /api/chat/session
+        S->>P: getMessages + presentation
+        S-->>B: canonical transcript (full resync)
+    end
+    Note over B: sessionStorage cursor pi:sse:last-event-id:<sid><br/>updated from each event id
+    E->>P: AgentConnectionEvent
+    P->>P: mapAgentConnectionEvent -> ChatStreamEvent[]
+    P->>R: push(seq) + notify listeners
+    R-->>S: flush on listener tick
+    S-->>B: id: seq, event: message, data: frame
 ```
 
-1. **Submit** — `web/app/src/lib/pi/use-pi-chat-messaging.ts`
-   (`sendMessage`) inserts an optimistic user message, ensures a session
-   exists (`POST /api/chat/new` via `web/server/src/handlers/chat-new.ts`),
-   and calls `client.streamMessage`.
-2. **Turn stream** — `web/app/src/routes/api/chat.ts` delegates to
-   `handleChatPost` (`web/server/src/handlers/chat.ts`). It validates
-   `ChatRequestSchema`, resolves the session (live lookup, else cold resume),
-   validates attachments, applies the requested model/thinking level, writes
-   a `start` frame carrying `FLEET_ADAPTER_CAPABILITIES`, then fires
-   `PrimeBridge.prompt` and forwards matching frames as NDJSON
-   (`application/x-ndjson`) until `done` or `error`.
-3. **Engine prompt** — `prime-bridge.ts` `prompt()` calls
-   `AgentSession.prompt(text, { images, streamingBehavior, queueIfBusy,
-   resumeIfBusy: true })`. Backend session commands (`/compact`, `/refine`,
-   `/goal`, `/autonomous`; parsed by `web/server/src/session-commands.ts`)
-   additionally await `waitForSessionInputIdle()` so the POST can emit a
-   synthetic `done` describing the outcome.
-4. **Mapping** — every `AgentSessionEvent` flows through
-   `web/server/src/event-mapper.ts` (`mapAgentSessionEvent`) into zero or more
-   `ChatStreamEvent`s: `delta` for text, `tool` parts with PascalCase types,
-   sanitized `reasoning` progress, `queue`, `compaction`, `retry`,
-   revision-gated `presentation` frames.
-5. **Dispatch** — `PrimeBridge.#dispatch` pushes each frame into the
-   session's ring buffer and notifies all listeners (every open turn stream
-   and every SSE connection for that session).
-6. **Render** — `web/app/src/lib/pi/chat-fetch.ts` (`readChatStream`) splits
-   NDJSON lines, Zod-validates structural events (fast-pathing high-frequency
-   `delta`), and hands frames to `applyChatStreamEvent`
-   (`web/app/src/lib/pi/chat-stream-state.ts`), which reconciles the
-   placeholder bubble id with the mapper's `${runId}-aN` id, appends deltas,
-   upserts tool parts, tracks activity labels, and merges the terminal
-   message on `done`.
+### Abort
 
-## NDJSON vs SSE division of labor
+`POST /api/chat/abort` (`web/server/src/handlers/chat-abort.ts`) requires `sessionId` and calls `PrimeBridge.abort`, which cancels every pending dialog in the session (`PendingDialogRegistry.cancelAll` with reason `user-abort`) and then `connection.abort()`. On the client, `stop()` aborts the fetch controller of the in-flight POST stream, calls `abortSession`, drops the stream's admission so queued submissions reject, resets `status` to `"ready"`, and clears the queue badge.
 
-| Channel | Endpoint | Carries | Lifetime |
-| --- | --- | --- | --- |
-| Turn stream (NDJSON) | `POST /api/chat` | The requesting client's own turn: `start`, deltas, tools, `done`/`error` | Opened per send; closed at terminal frame |
-| Live channel (SSE) | `GET /api/chat/events?sessionId=` | Everything dispatched for the session, including out-of-turn pushes (`tool-Question` dialogs, `notify`/`setStatus` states, queue updates, presentation snapshots) | One `EventSource` per visible session |
+### Queued steering and follow-ups
 
-The browser treats the NDJSON stream as authoritative while
-`status` is `"submitted"`/`"streaming"`: the SSE handler in
-`web/app/src/lib/pi/use-pi-chat.ts` skips reducer-bound frames during an
-active turn, except revision-gated `presentation` frames and the `connected`
-capabilities advertisement. Outside a turn, SSE feeds the same reducer, which
-is how a question raised by a background run (or another tab) appears live.
+Sending while a turn is active routes to `enqueueDuringStream` instead of a fresh turn. Enter sends a `steer`, Alt/Option+Enter sends a `followUp`; both POST to `/api/chat` with `streamingBehavior` set. The engine queues the prompt (`queueIfBusy: true`); the mapper turns `session_action_update` events into `queue` frames (`{ type: "queue", steering, followUp }`) which reach the enqueueing client on its own POST stream. When a `queue` frame arrives the client resolves that submission's admission promise, updates the queue badge, and refreshes the session list (the `queue` frame itself only lands on the main turn's stream). Submissions serialize through a chained tail promise so each waits for the previous stream's admission before POSTing.
 
-The SSE connection itself (`web/server/src/handlers/chat-events.ts`):
+## Key source files
 
-1. Writes a `connected` frame advertising adapter capabilities first (the
-   POST `start` frame is never ring-buffered, so reconnecting clients would
-   otherwise lose it).
-2. Reads the cursor from the `Last-Event-ID` header or a `lastEventId` query
-   parameter (the browser passes the stored cursor explicitly because manual
-   reconnects create a fresh `EventSource`).
-3. Drains the ring buffer on every dispatch and on connect, tagging each
-   frame with `id: <seq>`; sends a `: heartbeat` comment every 15 s.
+| File | Role |
+| --- | --- |
+| `web/server/src/handlers/chat.ts` | `POST /api/chat` turn handler, `chooseChatStartId`, `streamingBehavior` defaulting, session-command POST completion, transcript-fallback `done`. |
+| `web/server/src/handlers/chat-events.ts` | `GET /api/chat/events` SSE route: `connected` frame, `Last-Event-ID`/query cursor, replay flush, overflow signaling, heartbeat. |
+| `web/server/src/handlers/chat-abort.ts` | `POST /api/chat/abort`. |
+| `web/server/src/ring-buffer.ts` | 500-frame ring buffer with `seq` numbering and overflow detection. |
+| `web/server/src/sse-replay.ts` | Replay filtering for first-time clients and entry normalization across HMR. |
+| `web/server/src/pending-dialogs.ts` | Dialog registry consulted by SSE replay; answers via `POST /api/chat/question`. |
+| `web/server/src/prime-bridge.ts` | `#dispatch` to ring buffer + listeners, `replaySince`, `prompt`/`steer`/`followUp`/`abort`. |
+| `web/app/src/lib/pi/use-pi-chat.ts` | Per-session `EventSource`, sessionStorage cursor, resync on `agent_settled`, stop/new/resume. |
+| `web/app/src/lib/pi/use-pi-chat-messaging.ts` | Turn submission, optimistic messages, queue admission, transcript reconciliation. |
+| `web/app/src/lib/pi/chat-stream-state.ts` | Idempotent `applyChatStreamEvent` reducer. |
+| `web/app/src/lib/pi/chat-fetch.ts` | `readChatStream` NDJSON parsing, validation fast path, sequence-gap warnings. |
+| `web/app/src/lib/pi/chat-client.ts` | Typed fetch wrappers (`streamMessage`, `abortSession`, `loadSession`). |
 
-## Ring-buffer replay and resync-required
+## Edge cases and known gaps
 
-Each session owns one `RingBuffer` (`web/server/src/ring-buffer.ts`,
-capacity 500, monotonic `seq` starting at 1). On reconnect the server replays
-frames with `seq > lastEventId`. If the cursor predates the oldest retained
-entry (`replaySince` returns `overflowed: true`), the handler emits
-`{type:"state", state:{name:"agent_settled", message:"resync-required"}}`;
-the client reacts to any `agent_settled` state by refetching
-`GET /api/chat/session` (`loadSession`), rebuilding messages, presentation,
-and queue state without starting a new turn. First-time connections (cursor
-0) replay only still-pending `tool-Question` frames — answered questions stay
-in the buffer without terminal frames and are filtered out by
-`web/server/src/sse-replay.ts`.
+- Ring buffer capacity is per session and in-memory (500 frames); a server restart empties it, so any `lastEventId` cursor stored in `sessionStorage` points at a dead window and the reconnecting client effectively gets a first-time replay.
+- Pending dialogs are not persisted: a server restart cancels the engine-side awaits, and the 60 s dialog timeout auto-cancels with a `tool-Question` `output-error` frame so UIs clear the card. See [Tool cards](features--tool-cards).
+- The `start` frame is never ring-buffered; capabilities are re-advertised by the SSE `connected` frame instead, and the POST stream supplies `start` for its own turn only.
+- `done` frames with `sessionReset: true` are deliberately dropped by both the reducer and the POST handler so runtime re-attachment does not end a live turn prematurely.
+- Queue frame delivery is asymmetric: `queue` events ride the main turn's NDJSON stream, so a steering submission refreshes the session list to update the badge instead of waiting for an event it will never receive.
+- `readChatStream` skips zod validation for `delta` frames for performance; malformed deltas are passed through and surface as reducer no-ops rather than errors.
 
-## Steering and follow-up admission
+## Related pages
 
-While a turn is running, pressing Enter queues a *steer*; Alt+Enter queues a
-*follow-up* (`use-pi-chat-messaging.ts` inspects the Alt modifier at
-key-press time). Both go through `enqueueDuringStream`, which serializes
-submissions behind the previous one, waits for the main turn's stream
-admission (its `start` frame), then POSTs with
-`streamingBehavior: "steer" | "followUp"`.
-
-Server-side, `chooseChatStartId` lets only a queued steer/follow-up continue
-the active assistant bubble (matching the mapper's `currentMessageId`); any
-normal send gets a fresh id even if an interrupted run left the mapper marked
-in-flight, so late deltas can never overwrite an older turn. Queued items
-surface as `queue {steering, followUp}` frames (from the engine's
-`session_action_update` events) that update the shell's queue badge; the
-engine delivers steering between tool calls and follow-ups only after the
-agent settles (`AgentSession.steer`/`followUp` in
-`packages/coding-agent/src/core/agent-session.ts`).
-
-## Abort
-
-Stop does three things at once (`use-pi-chat.ts` `stop`): rejects the local
-stream admission, aborts the fetch `AbortController`s, and POSTs
-`/api/chat/abort`. The handler calls `PrimeBridge.abort`, which cancels every
-pending dialog for the session (reason `user-abort`, emitting
-`tool-Question` cancellation frames) and then `AgentSession.abort()`.
-Deleting a session follows the same path plus sidecar cleanup.
-
-Related pages: [Tool cards](features--tool-cards) for the rendered half of `tool`
-frames, [Slash commands](features--slash-commands) for the session-command variant
-of this stream, [web-server](packages--web-server) and
-[web-app](packages--web-app) for layer internals, and
-[ChatStreamEvent](primitives--chat-stream-event) for frame semantics.
+- [Slash commands](features--slash-commands) — backend session commands share this POST stream but complete with a synthetic `done` frame.
+- [Tool cards](features--tool-cards) — rendering `tool` frames and answering `tool-Question` dialogs.
+- [Session presentation](features--session-presentation) — the `presentation` payload carried in `done` frames and pushed over SSE.
+- [Web API](api--web-api) — full endpoint reference.
+- [Architecture](overview--architecture) — transport boundaries and layer map.

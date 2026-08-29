@@ -1,48 +1,64 @@
 # API
 
-Active contributors: Zachary BENSALEM, kt, Sebastian Müller
+Active contributors: Zachary BENSALEM
 
-Fleet Prime Agent exposes two independent programmatic surfaces. They do not
-talk to each other: the web stack is in-process, the daemon is
-socket-based.
+Fleet exposes one HTTP API under `/api`. It is mounted as TanStack Start server
+routes in `web/app/src/routes/api/**`, and every route delegates 1:1 to a
+handler function in `web/server/src/handlers/**`. The route files are thin
+wrappers: they import a `handle*` function from `@prime-agent/web-server` and
+pass the incoming `Request` through unchanged. All request parsing, bridge
+calls, and response shaping happen in the handler layer.
 
-| Surface | Where it lives | Transport | Consumers |
-| ------- | -------------- | --------- | --------- |
-| Fleet Web HTTP API | `web/app/src/routes/api/` (thin TanStack Start routes) delegating to `web/server/src/handlers/` | HTTP: NDJSON turn stream over POST, SSE push channel, JSON REST | The Qredence browser UI (`web/app`, `web/design`). No auth; binds to `127.0.0.1`. |
-| Daemon RPC protocol | `packages/coding-agent/src/modes/daemon/daemon-protocol.ts` plus ~25 sibling modules (vendored upstream) | JSONL frames over a local Unix socket (Windows named pipe) | TUI and other engine clients through `DaemonAgentConnection` / the `AgentConnection` seam. Not used by `web/server` today. |
+## Transport styles
 
-Why two surfaces exist:
+- **NDJSON-over-POST** for turns. `POST /api/chat` streams one turn as
+  newline-delimited JSON `ChatStreamEvent` frames
+  (`Content-Type: application/x-ndjson`), starting with a `start` frame and
+  ending with `done` or `error`.
+- **SSE** for out-of-turn pushes. `GET /api/chat/events?sessionId=` is a
+  `text/event-stream` channel with ring-buffer replay keyed on `Last-Event-ID`.
+  It carries dialogs, state signals, and presentation updates that arrive while
+  no turn request is open.
+- **Plain JSON** for everything else: sessions, models, settings, providers,
+  resources, commands, projects, workspace inspection, health. Error responses
+  are JSON `{ message: string }` produced by `wrapApiHandler`, with local
+  filesystem paths redacted by `safeErrorMessage`.
 
-- The Fleet web product drives agent sessions inside its own Node process
-  (`PrimeBridge` in `web/server/src/prime-bridge.ts`), so its HTTP handlers
-  call engine APIs directly. See [packages/web-server.md](packages--web-server).
-- The daemon exists so TUI sessions outlive their terminal client. Its
-  protocol is owned by upstream `PrimeIntellect-ai/prime-agent`; Fleet only
-  consumes it through syncs. See
-  [packages/coding-agent/daemon.md](packages--coding-agent--daemon).
+## Authentication
 
-Both stream agent activity as events — NDJSON `ChatStreamEvent` lines on the
-web side, sequenced `session_event` envelopes on the daemon side — but the
-shapes, versioning schemes (`FLEET_ADAPTER_CAPABILITIES` vs.
-`DAEMON_PROTOCOL_VERSION`/`DAEMON_SCHEMA_REVISION`), and consumers are fully
-separate. End-to-end streaming behavior:
-[features/streaming-chat.md](features--streaming-chat). System context:
-[overview/architecture.md](overview--architecture).
+None. Fleet is a loopback-only single-user tool; the production launcher binds
+to `127.0.0.1` and validates the `Origin` header, and the dev server runs on
+localhost. There are no tokens, sessions, or multi-user identities. See
+[Security](security) for the rationale and the adjacent protections
+(attachment size caps, OpenUI artifact CSP sanitization, path containment).
 
-## Pages
+## Remote runtime
 
-| Page | Covers |
-| ---- | ------ |
-| [web-api.md](api--web-api) | Every HTTP endpoint verified against route files: method, path, purpose, request/response shapes, error behavior; NDJSON and SSE framing; `Last-Event-ID` replay semantics; the error envelope from `web/server/src/wrap-api-handler.ts`. |
-| [daemon-protocol.md](api--daemon-protocol) | Socket discovery, `daemon_hello` handshake and version negotiation, command/event envelope, key RPC methods with cursor-based replay, the supervisor-to-worker protocol split, and the rule that protocol changes arrive only via upstream sync. |
+The optional `VITE_FLEET_PI_CHAT_RUNTIME_URL` environment variable (read in
+`web/app/src/lib/pi/chat-runtime-url.ts`) points the browser at a remote
+runtime. When set, paths under `/api/health`, `/api/chat`, `/api/projects`,
+and `/api/workspace` are prefixed with that base URL; unset, the browser calls
+the same-origin routes. This works because the handlers are process-agnostic
+`Request → Response` functions.
 
-## Cross-cutting rules
+## Where to read next
 
-- Browser code never imports `@earendil-works/*`; it speaks HTTP only.
-  Engine imports are confined to `web/server`.
-- Vendored code under `packages/` and `prime-agent-runtime/` is never edited
-  locally; changes to either surface's engine side come from
-  `node scripts/sync-upstream.mjs --apply <tag>`.
-- When an upstream sync raises daemon protocol constants or touches the
-  adapter-consumed exports, update `web/server` in the same PR per
-  `AGENTS.md` and review `web/docs/architecture/fleet-adapter-contract-v1.md`.
+- [Web API](api--web-api) — the full endpoint reference: methods, paths,
+  request bodies, response shapes, and status codes.
+- [Daemon protocol](api--daemon-protocol) — the engine-side protocol Fleet
+  depends on: socket identity checks, session create/attach, and the adapter
+  contract v1.
+- [Streaming chat](features--streaming-chat) — client-side transport
+  behavior and reconnection.
+- [ChatStreamEvent](primitives--chat-stream-event) — the wire frame type
+  reference.
+
+## Key source files
+
+| File | Role |
+| --- | --- |
+| `web/app/src/routes/api/**` | TanStack Start route wrappers: 36 method/path combinations across chat.ts, chat/**, projects.ts, projects/**, workspace/**, health.ts (`/api/chat/session` GET additionally dispatches on `attachmentId`) |
+| `web/server/src/handlers/**` | `Request → Response` handler functions, one per endpoint |
+| `web/server/src/wrap-api-handler.ts` | `wrapApiHandler` error boundary + `safeErrorMessage` path redaction |
+| `web/protocol/src/chat-protocol.ts` | Wire types: `ChatStreamEvent`, `ChatRequest`, response shapes |
+| `web/app/src/lib/pi/chat-runtime-url.ts` | `VITE_FLEET_PI_CHAT_RUNTIME_URL` resolution |

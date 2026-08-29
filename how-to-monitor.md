@@ -1,137 +1,110 @@
-# Monitoring
+# How to monitor
 
-Active contributors: Mario Zechner, kt, Zachary BENSALEM
+Active contributors: kt, Zachary BENSALEM, Sebastian Müller, Seth Karten
 
-## Reality check
-
-Fleet Prime Agent is a local, single-user application. There is **no
-production observability stack**: no metrics collection, no distributed
-tracing, no alerting infrastructure. If you need those, you would have to add
-them. What exists is a set of local signals — a health endpoint, a structured
-log file, live event streams, session transcripts, and process journals —
-plus CI-level stress testing.
+Fleet Prime has **no metrics, tracing, or alerting infrastructure**. There is
+no Prometheus endpoint, no OpenTelemetry exporter, and no log aggregation.
+Observability is a handful of local signals you check by hand. This page is
+the complete list.
 
 ## Health endpoint
 
-`GET /api/health` (handler: `web/server/src/handlers/health.ts`, route:
-`web/app/src/routes/api/health.ts`) returns:
+`GET /api/health` (`web/server/src/handlers/health.ts`) is the only
+machine-checkable signal:
 
 ```json
-{
-  "ok": true,
-  "kernel": { "ok": false, "reason": "not-started" },
-  "uptimeMs": 123456.789
-}
+{ "ok": true, "kernel": { "ok": true }, "uptimeMs": 123456 }
 ```
 
-- `ok` is always `true` on any response — the endpoint itself is the
-  liveness signal; if the server responds at all, the process is up.
-- `kernel` reports IPython kernel readiness per resolved cwd from
-  `PrimeBridge.kernelReadyState()` (`web/server/src/prime-bridge.ts`). States:
-  `{"ok": false, "reason": "not-started"}` before any session touched that
-  cwd, `pending` during bootstrap (the provisioner races a 30s timeout),
-  `{"ok": true}` after `IpythonKernelProvisioner.ensure()` succeeded, or an
-  error message as `reason` on failure. Failures also surface as 503s from
-  `/api/chat/new`.
-- `uptimeMs` is Node's `process.uptime()`, useful to confirm a restart
-  happened.
+- `ok` — process liveness; always true if the server answered.
+- `kernel` — IPython kernel readiness for the request's working directory,
+  from `PrimeBridge.kernelReadyState(cwd)`.
+- `uptimeMs` — `process.uptime()`, useful for spotting unexpected restarts.
 
-A simple liveness probe is therefore `curl -fsS http://127.0.0.1:3000/api/health`.
+The release smoke test (`scripts/check-web-release.mjs`) and the source
+installer smoke test both probe this endpoint, so it is the canonical "is it
+up" check.
 
-## Logs
+### Kernel readiness gate
 
-The engine routes all structured logging — coding-agent and pi-ai — into one
-JSONL file:
+`PrimeBridge` provisions one IPython kernel per working directory
+(`IpythonKernelProvisioner.ensure`, 30s timeout) and tracks per-cwd state in
+`#kernelStateByCwd`. `kernelReadyState` reports:
 
-- Path: `~/.prime/agent/logs/agent.jsonl` (override the base dir with
-  `<PREFIX>_CODING_AGENT_DIR`; see `packages/coding-agent/src/config.ts`).
-- Installed by `installFileLogSink` in
-  `packages/coding-agent/src/core/logging.ts`: every log entry is serialized
-  as one JSON line with merged context fields including `pid` and late-bound
-  mode/session id (`setLogContext`). Filter by `pid` when multiple processes
-  share the file.
-- Size-bounded: rotation at 20 MiB keeps one generation as `agent.jsonl.old`
-  (`appendRotatingLog`). Writes are best-effort and never throw into the
-  caller.
-- Related files in the same directory: `client-errors.log`,
-  `agent-traces.log`, and per-socket daemon logs
-  (`<basename>.<sha256-8>.log`).
+| State | Meaning |
+| --- | --- |
+| `{ ok: false, reason: "not-started" }` | No provisioning attempted yet for this cwd |
+| `{ ok: false, reason: "pending" }` | Provisioning in flight |
+| `{ ok: true }` | Kernel ready |
+| `{ ok: false, reason: "<error>" }` | Provisioning failed; reason carries the failure (for example `"no kernel"`) |
 
-## Live event visibility
+A chat turn waits on the readiness gate, so a `failed` kernel state shows up
+as a stalled or failed turn in the UI before it shows up anywhere else.
 
-While a session runs you can watch everything the UI sees:
+## Debug traces
 
-- **NDJSON turn stream**: `POST /api/chat` streams `ChatStreamEvent` frames
-  for the active turn.
-- **SSE push channel**: `GET /api/chat/events?sessionId=` streams out-of-turn
-  frames with ring-buffer replay via `LastEventId`. Replaying cursor 0 with
-  curl gives you the retained history immediately.
-- **Ring buffer**: each session keeps a 500-frame buffer of monotonic-seq
-  events (`web/server/src/ring-buffer.ts`). Beyond 500 frames the oldest are
-  evicted and replay reports overflow (`resync-required`), so it is a recent-
-  history window, not an archive.
-- **Session JSONL transcripts** are the durable audit trail: every message,
-  tool call, tool result, and presentation revision lands in the transcript
-  under `~/.prime/agent/sessions/<...>.jsonl` via `SessionManager`. Unlike
-  ring buffers they survive restarts; resume reads them back verbatim.
+Setting `PRIME_BRIDGE_DEBUG=1` in the server environment turns on stderr
+trace logging in `web/server/src/handlers/chat.ts` (request lifecycle) and
+`web/server/src/prime-bridge.ts` (event dispatch and kernel gate). It is off
+by default and writes only to stderr, so it appears in the launcher's
+console output. There is no log level system beyond this flag.
 
-## Process journals
+## Daemon socket health
 
-Two append-only mechanisms track background processes:
+`web/server/src/daemon-runtime.ts` keeps the upstream daemon honest with
+`probeDaemon(socketPath)`: connect with a timeout, wait for the hello frame,
+and require `DAEMON_PROTOCOL_NAME@DAEMON_PROTOCOL_VERSION` to match the
+pinned runtime exactly. The probe returns `compatible`, `incompatible`
+(with the found vs expected versions in `detail`), or `unreachable` — an
+incompatible or unreachable daemon is replaced by spawning the pinned CLI
+with `--mode daemon`. Daemon and client logs land in
+`~/.prime/agent/logs/` (one JSON-lines log per daemon socket). See
+[Daemon protocol](api--daemon-protocol).
 
-- **Orphan journal**
-  (`packages/coding-agent/src/core/orphan-process-journal.ts`): spawned
-  process groups append `{pid, ownerPid, processStartId, active}` records to
-  a journal file whose path is injected via
-  `PRIME_AGENT_INTERNAL_ORPHAN_PROCESS_JOURNAL` (owned-session workers use a
-  mkdtemp-style path under the system temp dir). On next start the worker reads it, re-verifies each PID against
-  its recorded process-start identity (so PID reuse cannot cause a wrongful
-  kill), and reaps leftovers. Read it manually to see which spawned PIDs a
-  worker believed were alive.
-- **Session leases** (`packages/coding-agent/src/core/session-lease.ts`):
-  record which owner holds each open session, enabling stale-lease reclaim
-  and the `SessionAlreadyActiveError` guard. Useful when debugging "session
-  already active" after a crash.
+## SSE liveness
 
-## Telemetry (outbound, not monitoring)
+`GET /api/chat/events` (`web/server/src/handlers/chat-events.ts`) emits an
+SSE comment line `: heartbeat` every 15 seconds. These keep proxies and
+browsers from declaring the connection dead and are the only built-in
+connection-liveness signal. Missed frames are replayed from the per-session
+ring buffer (500 frames) via `Last-Event-ID`; overflow produces a
+`state: resync-required` frame telling the client to rehydrate the session.
 
-The engine's telemetry module (`packages/coding-agent/src/core/telemetry.ts`)
-is product analytics, not your observability tool: it batches run/session
-counters and POSTs them to PrimeIntellect's endpoint when enabled. It is on
-by default and can be disabled via settings or `PRIME_AGENT_TELEMETRY=false`
-/ `DO_NOT_TRACK=true` / `PI_OFFLINE=true`. See [Security](security) for
-the full payload description. Do not expect it to help you debug a local
-instance.
+## Where logs and artifacts land
 
-## CI-level monitoring
+| Signal | Location |
+| --- | --- |
+| Launcher/server console | stdout/stderr of the `fleet-agent` process (where `PRIME_BRIDGE_DEBUG=1` traces appear) |
+| Session transcripts | `~/.prime/agent/sessions/<sessionId>.jsonl` — the full authoritative record of every turn |
+| Session presentation sidecar | `~/.prime/agent/session-artifacts/<sessionId>/presentation.json` |
+| Daemon and client logs | `~/.prime/agent/logs/` |
+| Daemon socket | `$TMPDIR/prime-agent-<uid>/daemon.sock` |
 
-There is no runtime alerting, but two workflows exercise the system on a
-schedule/continuously (all under `.github/workflows/`):
+The `scripts/` directory also has ad-hoc analysis tools (`stats.ts`,
+`cost.ts`, `session-context-stats.mjs`) that parse the JSONL transcripts for
+usage and cost reporting; run them with `npx tsx` when you need numbers.
 
-- `ci.yml` — build + check plus a test matrix including coding-agent process
-  smoke tests and kernel tests on every push/PR to main.
-- `nightly-process-stress.yml` — nightly (`0 9 * * * UTC`) run of
-  `test:process-stress` with `PRIME_AGENT_STRESS_WORKERS=10`, hammering
-  spawn/kill/orphan-recovery paths. A red nightly is the closest thing this
-  project has to a process-lifecycle alarm.
+## Telemetry
 
-Workflow failures surface through GitHub Actions notifications; there is no
-separate paging integration.
+The web adapter passes `telemetryDisabled: true` into the runtime session
+config (`web/server/src/daemon-runtime.ts`, and the in-process test
+connection in `web/server/src/in-process-test-connection.ts`), so the
+adapter itself never emits telemetry. There is nothing to monitor on the
+telemetry side because there is none.
 
-## Quick triage recipe
+## Practical checks
 
-1. Server up? `curl http://127.0.0.1:3000/api/health` → check `uptimeMs` and
-   `kernel.reason`.
-2. What happened recently?
-   `tail -50 ~/.prime/agent/logs/agent.jsonl | jq .` (filter `.pid`).
-3. Full history of a conversation? Find the session file under
-   `~/.prime/agent/sessions/` and read the JSONL directly.
-4. Stray processes after a crash? Check the orphan journal path printed by
-   the owning worker, then re-run the app once — recovery runs on start.
+1. `curl -s http://127.0.0.1:3000/api/health` — liveness plus kernel state.
+2. Watch the launcher console; set `PRIME_BRIDGE_DEBUG=1` when a turn
+   misbehaves.
+3. Inspect `~/.prime/agent/sessions/<id>.jsonl` for the ground truth of what
+   the model did.
+4. Check `~/.prime/agent/logs/` when the daemon will not start or keeps
+   being respawned.
 
-## Related pages
+## Related
 
-- [Deployment](deployment) — running instances
-- [Web API](api--web-api) — full endpoint reference including `/api/health`
-- [Coding-agent kernel](packages--coding-agent--kernel) — kernel lifecycle and orphan journaling detail
-- [Design decisions](background--design-decisions)
+- [Deployment](deployment) — full state-location table
+- [Daemon protocol](api--daemon-protocol) — hello handshake and versioning
+- [Web API](api--web-api) — `/api/health` and `/api/chat/events`
+- [Debugging](how-to-contribute--debugging) — developer-side debugging flow

@@ -2,155 +2,123 @@
 
 Active contributors: Zachary BENSALEM
 
+`@prime-agent/web-protocol` (`web/protocol/`) is the single typed contract between the browser and the adapter server. It has no workspace dependencies: `app`, `design`, and `server` all import it, and nothing imports back. It ships TypeScript source directly (`main` points at `./src/index.ts`), so all three consumers type-check the same files, and it depends only on `zod`, `@asteasolutions/zod-to-openapi`, and `@openuidev/lang-core`.
+
 ## Purpose
 
-`web/protocol` (`@prime-agent/web-protocol`) is the wire contract between the Fleet browser code and `web/server`. It defines every type and Zod schema that crosses HTTP (NDJSON turn stream, SSE replay channel, REST JSON), plus pure helpers used by both sides: provider catalog metadata, model-pattern matching, session-label redaction, and the generated OpenUI prompt spec.
-
-Two rules define the package:
-
-1. **Engine-free.** It has zero dependencies on `@earendil-works/*` and must never gain any. Both `web/app`/`web/design` (browser) and `web/server` (Node) import it, so it can only depend on `zod`, `@asteasolutions/zod-to-openapi`, and `@openuidev/lang-core`. The engine-facing translation happens exclusively in `web/server/src/event-mapper.ts`.
-2. **Forward-tolerant.** Optional capability-gated fields (`adapterCapabilities`, `sessionReset`, unknown feature strings) let newer adapters talk to older clients; consumers gate only on values they know. This is codified in `web/docs/architecture/fleet-adapter-contract-v1.md`.
+Define, once, everything that crosses the HTTP boundary: the `ChatStreamEvent` frame union streamed by `POST /api/chat`, the message/part shapes rendered by the browser, request/response types for sessions, models, providers, settings, projects, and workspace, the Fleet error envelope with remediation actions, adapter capability advertisement, session presentation records, and zod schemas used for runtime validation and OpenAPI documentation. When a change needs runtime state in the browser, it goes through a new wire field here first; see [Patterns and conventions](how-to-contribute--patterns-and-conventions).
 
 ## Directory layout
 
 ```
 web/protocol/
-├── package.json                  # @prime-agent/web-protocol; subpath exports per module
-└── src/
-    ├── index.ts                  # Barrel re-exporting chat-protocol, chat-types, fleet-contract,
-    │                             #   model-patterns, openui-prompt, provider-catalog, session-label
-    ├── chat-protocol.ts          # ChatStreamEvent union + all request/response/presentation types
-    ├── chat-protocol.zod.ts      # Zod mirrors of the protocol types (re-exported from schemas/)
-    ├── chat-types.ts             # ChatMessage / ChatMessagePart / ChatToolPart primitives
-    ├── fleet-contract.ts         # Session/project identity, attachments, ChatEvent legacy union
-    ├── model-patterns.ts         # Glob/exact enabled-model pattern matching
-    ├── provider-catalog.ts       # Settings provider catalog + id prefixes + env scrub lists
-    ├── session-label.ts          # Secret redaction for transcript-derived labels
-    ├── openui-signatures.ts      # GENERATED PromptSpec (component signatures + JSON schema)
-    ├── openui-schema.generated.json  # GENERATED JSON schema twin
-    ├── openui-prompt.ts          # buildOpenUIPrompt(mode) over the generated spec
-    └── schemas/
-        ├── z.ts                  # zod instance patched with .openapi()
-        ├── shared.ts             # Re-exports patched z; shared enums + primitive schemas
-        ├── chat.ts               # Stream event / message / presentation schemas
-        ├── settings.ts           # Pi settings schemas
-        ├── catalog.ts            # Models/providers/resources/workspace response schemas
-        └── misc.ts               # ErrorResponseSchema, HealthResponseSchema
+├── package.json                  # exports map with per-module subpaths
+├── src/
+│   ├── index.ts                  # flat re-export surface
+│   ├── chat-protocol.ts          # core wire types (787 lines)
+│   ├── chat-types.ts             # ChatMessage and message part types
+│   ├── chat-protocol.zod.ts      # aggregated zod schema exports
+│   ├── fleet-contract.ts         # zod-first contracts: ids, projects, attachments, chat events
+│   ├── openui-artifact.ts        # HTML artifact validation and CSP normalization
+│   ├── openui-prompt.ts          # OpenUI prompt builder (rules per mode)
+│   ├── openui-signatures.ts      # generated component signature spec
+│   ├── provider-catalog.ts       # provider catalog, instance ids, env scrub lists
+│   ├── model-patterns.ts         # enabled-model glob matching
+│   ├── session-label.ts          # credential redaction for session labels
+│   └── schemas/                  # per-domain zod schemas (chat, catalog, settings, shared, misc, z)
 ```
 
-Subpath exports (`package.json`): `.`, `./chat-types`, `./chat-protocol`, `./chat-protocol.zod`, `./fleet-contract`, `./model-patterns`, `./provider-catalog`, `./session-label`, `./schemas/*`. Browser code imports narrow subpaths (e.g. `@prime-agent/web-protocol/chat-protocol`) to keep bundles small.
+The `exports` map exposes subpaths (`./chat-protocol`, `./fleet-contract`, `./openui-artifact`, `./model-patterns`, `./provider-catalog`, `./session-label`, `./schemas/*`) so server code can import zod-heavy modules without pulling prompt builders into the browser bundle.
 
 ## Key abstractions
 
-### `ChatStreamEvent` (`web/protocol/src/chat-protocol.ts`)
-
-The discriminated union carried by both transports. A turn begins with `start`, mixes content/lifecycle frames, and ends with `done` or `error`.
-
-| Frame | Shape | Purpose |
-|---|---|---|
-| `start` | `{type:"start", id, runId, sessionId, requestKind?, sessionReset?, diagnostics?, adapterCapabilities?}` | Turn handshake; carries capability negotiation. |
-| `delta` | `{type:"delta", text, messageId?}` | Incremental assistant text. |
-| `tool` | `{type:"tool", part: ChatToolPart, messageId?}` | Tool card update; `part.state` walks `input-streaming` -> `output-available`\|`output-error`. |
-| `message` | `{type:"message", message: ChatMessage}` | Complete message (e.g. hydrated user message). |
-| `plan` | `{type:"plan", mode, executing, completed, total, state}` | Plan-mode progress. |
-| `state` | `{type:"state", state:{name, message?}}` | Lifecycle ticks: `agent_start`, `agent_settled`, `turn_start/end`, ... The SSE overflow signal is `state {name:"agent_settled", message:"resync-required"}`. |
-| `queue` | `{type:"queue", steering[], followUp[]}` | Steer/follow-up queue snapshot. |
-| `reasoning` | `{type:"reasoning", presentation: ChatReasoningPresentation, messageId?}` | Controlled progress summary (`reasoning-summary-v1`). Phases: `waiting/context/planning/executing/responding/recovering/complete/error`; steps are fixed Fleet copy and can never contain raw model thought text. |
-| `compaction` | start `{phase:"start", reason}` / end `{phase:"end", reason, aborted, willRetry, errorMessage?}` | Context compaction progress. |
-| `retry` | start `{phase:"start", attempt, maxAttempts, delayMs}` / end `{phase:"end", success, attempt, finalError?}` | Auto-retry progress. |
-| `presentation` | `{type:"presentation", sessionId, presentation: PrimeAgentSessionPresentation}` | Full revision-incremented snapshot: user bash runs, RLM children, refinements, goal, recap, artifact runs. |
-| `thinking` | legacy | Accepted from older adapters; browsers must ignore it. Current adapters never emit it. |
-| `done` | `{type:"done", runId, message: ChatMessage, sessionId, requestKind?, sessionReset?}` | Terminal success with the final assistant message. |
-| `error` | `{type:"error", message, runId?}` | Terminal failure. |
-
-`requestKind: "session-command"` marks non-turn completions (e.g. `/refine`, `/compact` synthetic done frames).
-
-### Message primitives (`web/protocol/src/chat-types.ts`)
-
-`ChatMessage = {id, role: "user"|"assistant", parts, createdAt?, source?}` where parts are `ChatTextPart | ChatErrorPart | ChatImagePart | ChatToolPart`. `ChatToolPart` is deliberately loose on this side (`{type: string, toolCallId?, state?, input?, output?, result?}`) because part types mirror engine tool names PascalCased by the server (`tool-Bash`, `tool-IPython`, `tool-Question`, `tool-FleetReasoning`, ...); rendering dispatch lives in `web/design`.
-
-### Capability negotiation
-
-`FLEET_ADAPTER_CAPABILITIES = {protocolVersion: 1, schemaRevision: 1, features: ["reasoning-summary-v1"]}` — advertised in the POST `start` frame and re-advertised in the SSE `connected` frame. `FleetAdapterFeature` allows unknown strings so future features degrade gracefully.
-
-### Zod schema organization (`web/protocol/src/schemas/`)
-
-`schemas/z.ts` extends the zod instance with OpenAPI metadata once; `schemas/shared.ts` re-exports that patched instance so every fragment module sees `.openapi()` registered regardless of import order. Domain files then compose:
-
-- `schemas/chat.ts` — mirrors of everything in `chat-protocol.ts` (`ChatStreamEventSchema`, `ChatRequestSchema`, `ChatNewRequestSchema`, presentation schemas, ...). Handlers validate request bodies here (`ChatRequestSchema.parse(...)` in `web/server/src/handlers/chat.ts`).
-- `schemas/settings.ts` — `ChatPiSettings*` schemas.
-- `schemas/catalog.ts` — models/providers/resources/workspace responses.
-- `schemas/misc.ts` — error and health envelopes.
-- `chat-protocol.zod.ts` aggregates and re-exports them under one subpath.
-
-The plain-TS types in `chat-protocol.ts` remain the source of truth for readers; the Zod layer exists for runtime validation at trust boundaries and OpenAPI generation.
-
-### Provider catalog (`web/protocol/src/provider-catalog.ts`)
-
-- `PI_PROVIDER_CATALOG` — user-facing credential rows (id, display name, env var, optional `authType: "oauth"`), e.g. `openai`/`OPENAI_API_KEY`, `github-copilot` (OAuth).
-- `INFRA_PROVIDER_IDS` — config-only rows excluded from credential UI (Daytona, OCC base-url/model companions).
-- Id schemes: reserved `openai-chat-completions` slot, named instances `openai-chat-completions+<slug>` (`OCC_INSTANCE_ID_PREFIX`), general custom providers `custom+<slug>` (`CUSTOM_PROVIDER_ID_PREFIX`); helpers `isOccProviderId`, `isCustomProviderId`, `toInstanceSlug`, `toOccInstanceId`, `toCustomProviderId`, and `allocateProviderId` (slug, `-2`, `-3`, ..., timestamp fallback).
-- API families: `PiCustomProviderApi = "openai-completions" | "openai-responses" | "anthropic-messages" | "google-genai"` with `isOccFamilyApi` (OpenAI-compatible families eligible for `/v1/models` discovery).
-- `PI_LLM_RUNTIME_PROVIDER_IDS` + `PROVIDER_ENV_SCRUB_VAR_NAMES` — mirrored from pi-ai's env map; these vars are scrubbed on Vercel so org keys never reach chat or bash tools. An integrity test fails when this list drifts from upstream.
-
-### Model patterns (`web/protocol/src/model-patterns.ts`)
-
-`isModelPatternEnabled(model, patterns)` gates the models list: `undefined` allows all, `[]` denies all, otherwise a model passes when it matches at least one pattern. Matching is case-insensitive against id, modelId, name, key, and `provider/modelId` forms; `*`/`?` act as globs (compiled regexes cached, bounded cache); other patterns match exactly. A trailing `:<level>` suffix is stripped only when it names a real thinking level, so `openai:gpt-4o` stays intact while `gpt-4o:high` matches `gpt-4o`. `modelPattern(provider, modelId)` builds the canonical form.
-
-### Session labels (`web/protocol/src/session-label.ts`)
-
-`redactSessionLabelSecrets(label)` strips credential-shaped values (`sk-…`, `ghp_…`/`github_pat_…`, `xox…-…`, `AIza…`, plus `api key = …` style assignments) before transcript-derived titles reach browser chrome. Applied by `web/server/src/handlers/projects.ts` when listing sessions/projects.
-
-### `fleet-contract.ts`
-
-Identity and attachment contracts shared by browser and server:
-
-- `SessionIdSchema` / `ProjectIdSchema` — opaque, length-bounded ids; `ProjectId` is explicitly server-owned ("the browser must never infer a path from it").
-- Project CRUD/browse schemas including 10-minute `directoryToken`s for the folder picker.
-- `WorkspaceRelativePathSchema` — normalizes backslashes, rejects absolute paths, NUL bytes, and any `..` segment.
-- Attachments: `WorkspaceAttachmentSchema` vs `UploadedAttachmentSchema` discriminated on `kind`, with limits `MAX_ATTACHMENT_BYTES` (25 MiB) and `MAX_TURN_ATTACHMENT_BYTES` (100 MiB).
-- Legacy `ChatEvent` union + typed `ChatToolPart` variants (shell/ipython/file/search/mcp/plan/todo/generic) — an earlier generation contract still exported for compatibility.
-- UI action schemas: `OpenPanelActionSchema` (trusted local panel navigation), `OpenUIActionSchema` (generated-UI interactions).
-
-### OpenUI signatures and generated schema
-
-`openui-signatures.ts` and `openui-schema.generated.json` are generated artifacts (both headed "do not edit") describing the OpenUI component library the model may emit: layout (`Root`, `Stack`, `Grid`, `Group`), content (`Card`, `Text`, `Table`, charts, `DataTable`, `MetricGroup`), interactive (`Input`, `Select`, `Switch`, `Modal` with `$binding` reactive state, `Button`, `Action([...])` compositions), and Fleet-specific trusted components (`PanelAction` limited to Resources/Workspace/Artifacts panels with workspace-relative paths, read-only `Todo`, safe external `Citation`).
-
-Regeneration loop: the source of truth is `openUILibrary` in `web/design/src/components/openui/openui-library`. Run `pnpm --dir web --filter @prime-agent/web-design generate:openui-contract` to rewrite both generated files (biome-formatted), or `check:openui-contract` (same script with `--check`) in CI to fail on staleness. `web/protocol/src/openui-prompt.ts` consumes the generated `PromptSpec` via `buildOpenUIPrompt(mode)` (`agent` | `harness` | `plan` | `plan-execution`), producing the system-prompt fragment `web/server/src/prime-bridge.ts` appends through the resource loader's `appendSystemPromptOverride` — mode rules differ (Plan mode forbids OpenUI actions; agent modes enable tool calls).
+| Abstraction | Module | Purpose |
+| --- | --- | --- |
+| `ChatStreamEvent` | `chat-protocol.ts` | Discriminated union of NDJSON turn frames: `start`, `delta`, `tool`, `rlm`, `plan`, `state`, `queue`, `thinking` (legacy), `presentation`, `message`, `payload`, `reasoning`, `compaction`, `retry`, `done`, `error` |
+| `ChatMessage` / `ChatMessagePart` | `chat-types.ts` | Rendered message shape: text, error, image, payload, and tool parts with a `ChatToolCategory` (kernel, system, mcp, rlm, plan, question, custom) |
+| `FleetErrorEnvelope` | `chat-protocol.ts` | Structured error with 12 `FleetErrorCode` values and an optional `FleetErrorRemediation` action (`open_settings_tab`, `restart_kernel`, `retry_turn`, `compact_context`, `expand_budget`, `reconnect`) |
+| `FLEET_ADAPTER_CAPABILITIES` | `chat-protocol.ts` | Constant advertised in `start` and `connected` frames: `protocolVersion: 1`, `schemaRevision: 1`, features `["reasoning-summary-v1"]` |
+| `PrimeAgentSessionPresentation` | `chat-protocol.ts` | Durable session record: goal, recap, RLM tree/children, userBash runs, refinements, artifact runs |
+| `ChatPiSettings` | `chat-protocol.ts` | Editable Pi settings surface (compaction, retry, delivery modes, resources, transport) |
+| `ProjectIdSchema` / `SessionIdSchema` | `fleet-contract.ts` | Opaque identifier schemas; the browser must never infer a path from a ProjectId |
+| `MAX_ATTACHMENT_BYTES` / `MAX_TURN_ATTACHMENT_BYTES` | `fleet-contract.ts` | 25 MiB per file, 100 MiB per turn |
+| `validateAndNormalizeOpenUIHtmlArtifact` | `openui-artifact.ts` | Validates model-generated HTML and injects the artifact CSP |
+| `PI_PROVIDER_CATALOG` | `provider-catalog.ts` | Settings credential surface with env-var detection per provider |
+| `isModelPatternEnabled` | `model-patterns.ts` | Glob/exact matching of models against enabled-model patterns |
+| `redactSessionLabelSecrets` | `session-label.ts` | Strips credential-shaped strings before labels reach browser chrome |
 
 ## How it works
 
-Who imports this package, and how:
+### Wire types and frames
 
-- **Browser** (`web/app`, `web/design`): imports types (`ChatStreamEvent`, `ChatMessage`, project/session schemas) and pure helpers (`model-patterns`, `provider-catalog`) to render streams and build requests. ~84 files under `web/app/src` and `web/design/src` reference it. It must not import `@earendil-works/*`; anything engine-shaped arrives already translated as protocol frames.
-- **Server** (`web/server`): imports the same types plus the Zod layer for validating request bodies (`chat.ts`, `chat-new.ts`, `chat-providers.ts`, `projects.ts`, ...) and the helpers (`redactSessionLabelSecrets`, `isModelPatternEnabled`, catalog id helpers). It maps engine events into this package's shapes and never invents ad-hoc wire fields.
-- **Tests**: `web/server/src/__tests__/fleet-contract.test.ts` asserts server conformance to the contract; app-side reducer tests assert client tolerance of old/new frames.
+`chat-protocol.ts` declares the turn lifecycle as a discriminated union on `type`. A turn begins with `start` (carrying `runId`, `sessionId`, and `adapterCapabilities`), streams content through `delta`/`tool`/`rlm` frames plus `plan`/`state`/`queue` lifecycle signals and `compaction`/`retry` progress, and ends with `done` (final message plus optional presentation snapshot) or `error`. The `ChatConnectedFrame` opens the SSE replay channel and re-advertises capabilities. Capability advertisement is forward-tolerant: a newer adapter may raise `schemaRevision` or append unknown features, and consumers only gate on values they know.
 
-Data flow for a turn: browser POSTs a body validated by `ChatRequestSchema` -> server translates `AgentSessionEvent`s into `ChatStreamEvent[]` -> frames travel NDJSON/SSE -> browser reducers apply them idempotently keyed by run/message/tool identity -> terminal `done` reconciles the streamed bubble with the canonical hydrated message id (`${sessionId}-mN`).
+The `ChatThinkingEvent` frame is kept only for older adapters; current adapters never emit raw provider thinking (the `reasoning-summary-v1` feature replaces it with controlled `ChatReasoningPresentation` steps). The `ChatRequest` body type documents that `userId`/`userEmail` may appear on the wire for OpenAPI documentation but are stripped server-side and only set from the authenticated session.
+
+Message parts in `chat-types.ts` are browser-safe projections: `ChatPayloadPart` represents payloads the Prime Agent TUI would render inline, and `ChatToolPart` carries categorization, tool name, state, input/output, and duration.
+
+### Zod schemas
+
+Schemas live per-domain under `src/schemas/` and are aggregated by `chat-protocol.zod.ts`. `schemas/z.ts` patches zod with the zod-to-openapi `.openapi()` extension before any other schema module evaluates, so every schema doubles as OpenAPI metadata for the API docs; `schemas/shared.ts` defines the base enums (chat mode, plan action, thinking level, transport, delivery mode) and re-exports the patched instance. `schemas/chat.ts` (736 lines) mirrors the full frame union and presentation types, `schemas/catalog.ts` covers models/providers/resources/workspace responses, `schemas/settings.ts` covers `ChatPiSettings` and its partial update shape, and `schemas/misc.ts` defines health/error responses.
+
+`fleet-contract.ts` is the zod-first half of the package: identifiers (`SessionIdSchema`/`ProjectIdSchema` with length and character-set bounds), project summaries and directory browse responses built on opaque `directoryToken` values, the contained-path `WorkspaceRelativePathSchema` (rejects absolute paths, NULs, and `..` segments), attachment schemas (discriminated union of workspace and upload kinds, size-capped), the structured `ChatEventSchema` used for contract testing, and `OpenPanelActionSchema` with its panel/relativePath refinement. `ChatRequestSchema` in `schemas/chat.ts` enforces the per-turn attachment cap with a `superRefine` against `MAX_TURN_ATTACHMENT_BYTES`.
+
+The TypeScript types in `chat-protocol.ts` and the zod schemas are parallel declarations kept in sync by review and by the adapter parity tests; the index barrel renames the zod-inferred `ChatToolPart` to `FleetChatToolPart` to avoid colliding with the looser engine-projection type from `chat-types.ts`.
+
+### OpenUI artifact validation
+
+`openui-artifact.ts` validates model-generated HTML documents without parsing them in the host page: a 1 MiB byte cap (`MAX_OPENUI_HTML_ARTIFACT_BYTES`), forbidden elements (link/iframe/object/embed/base/form/portal/frameset), inline event handlers, external scripts and CSS imports, unsafe resource schemes, network APIs, and download/target attributes, then normalizes the document to carry the strict CSP meta tag (`default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; ...`). The scanners are linear-time; a previous CSS `url()` regex backtracked quadratically and was replaced by an explicit scanner. See [OpenUI artifacts](features--openui-artifacts) for the rendering pipeline and [Security](security) for the policy rationale.
+
+The companion `openui-prompt.ts` builds the model instructions (`buildOpenUIPrompt` with agent/harness/plan/plan-execution modes and an artifact variant) from the component spec in `openui-signatures.ts`, a 1009-line file generated by `web/design/scripts/generate-openui-contract.ts` that lists every OpenUI component signature the renderer supports.
+
+### Provider and model helpers
+
+`provider-catalog.ts` defines the Settings credential catalog (`PI_PROVIDER_CATALOG` with one detection env var per provider), OCC (OpenAI Chat Completions) and general custom provider instance id schemes (`openai-chat-completions+<slug>`, `custom+<slug>`) with slug normalization and collision-safe allocation, the full `PI_LLM_RUNTIME_PROVIDER_IDS` list mirrored from the engine's env-api-keys module, and the env-var scrub lists used to keep org credentials out of chat tools. `model-patterns.ts` implements enabled-model filtering: case-insensitive glob or exact matching against `id`/`name`/`key`/`provider/modelId` forms, with optional `:<thinkingLevel>` suffix stripping and a bounded compiled-regex cache. `session-label.ts` redacts secret-shaped values (provider key prefixes, named `password=`/`token=` pairs) from transcript-derived session labels.
 
 ## Integration points
 
-- `droid-wiki/packages/web-server.md` — the consumer/producer of every frame defined here.
-- `droid-wiki/packages/web-app.md` — browser consumption and reducer behavior.
-- `droid-wiki/features/streaming-chat.md` — end-to-end flow over these frames.
-- `web/docs/architecture/fleet-adapter-contract-v1.md` — versioning and evolution rules this package implements (`FLEET_ADAPTER_CAPABILITIES`).
-- Engine syncs: when upstream renames events or changes `AgentSessionEvent`, only `web/server`'s mapper changes; this package changes only if the wire surface itself evolves (then bump `schemaRevision` per the contract).
+- [Web server](web-server/index.md) validates requests and emits frames against these types; `event-mapper.ts` produces `ChatStreamEvent` values and `FleetErrorEnvelope` instances.
+- [Web app](web-app/index.md) reducers and hooks (`chat-stream-state`, `use-pi-chat`) consume the same union; the API route reference in [Web API](api--web-api) documents the endpoint surface built on these schemas.
+- [Web design](web-design/index.md) renders `ChatMessage`/`ChatToolPart` shapes and the OpenUI artifact documents; it also generates `openui-signatures.ts`.
+- The daemon-side engine contract is separate and upstream-owned; see [Daemon protocol](api--daemon-protocol). This package only defines the Fleet wire contract.
+- Adapter capability changes follow the versioned baseline in `web/docs/architecture/fleet-adapter-contract-v1.md`.
 
 ## Entry points for modification
 
-- New frame type: add the TS type to `src/chat-protocol.ts`, the Zod mirror to `src/schemas/chat.ts` (exported via `chat-protocol.zod.ts`), emit it from `web/server/src/event-mapper.ts`, and handle it in the browser reducer. Keep new behavior optional/capability-gated.
-- New request field: extend the request type and its schema together; strip client-supplied identity fields server-side rather than trusting them.
-- Provider catalog change: update `PI_PROVIDER_CATALOG` / runtime id lists and keep the Vercel scrub list consistent (integrity tests enforce the mirror).
-- Generated OpenUI artifacts: edit `web/design/src/components/openui/openui-library`, then regenerate; never hand-edit `openui-signatures.ts` / `openui-schema.generated.json`.
-- Never introduce an `@earendil-works/*` dependency here; if a type seems needed, define the wire shape locally and convert in `web/server`.
+| Change | Where |
+| --- | --- |
+| New stream frame or wire field | Add to the `ChatStreamEvent` union in `chat-protocol.ts`, mirror in `schemas/chat.ts`, update mapper and browser reducer, run adapter parity tests |
+| New error code or remediation action | Extend `FleetErrorCode`/`FleetErrorRemediationAction` and the matching zod enums |
+| Capability advertisement change | `FLEET_ADAPTER_CAPABILITIES`, bumping `schemaRevision` for breaking shape changes |
+| Attachment or project identifier rules | `fleet-contract.ts` schemas |
+| Artifact CSP or size policy | `openui-artifact.ts`; coordinate with [Security](security) |
+| OpenUI component surface | regenerate `openui-signatures.ts` from the design package script |
+| Provider catalog entry | `provider-catalog.ts`; check the integrity test against `PI_LLM_RUNTIME_PROVIDER_IDS` |
 
 ## Key source files
 
-- `web/protocol/src/chat-protocol.ts` — `ChatStreamEvent` union, presentations, capabilities (~600 lines).
-- `web/protocol/src/chat-types.ts` — message/part primitives.
-- `web/protocol/src/chat-protocol.zod.ts` + `web/protocol/src/schemas/*` — validation layer.
-- `web/protocol/src/fleet-contract.ts` — identity, attachments, legacy event union.
-- `web/protocol/src/provider-catalog.ts` — credential catalog and id schemes.
-- `web/protocol/src/model-patterns.ts` — enabled-model gating.
-- `web/protocol/src/openui-prompt.ts` (+ generated siblings) — generative-UI prompt contract.
-- `web/protocol/src/session-label.ts` — secret redaction.
+| File | Role |
+| --- | --- |
+| `web/protocol/src/chat-protocol.ts` | Core wire types: frames, error envelopes, capabilities, presentation, settings, request/response shapes |
+| `web/protocol/src/chat-types.ts` | Browser message and part types |
+| `web/protocol/src/chat-protocol.zod.ts` | Aggregated zod schema exports |
+| `web/protocol/src/fleet-contract.ts` | Zod contracts: ids, projects, directory browse, attachments, workspace paths |
+| `web/protocol/src/schemas/chat.ts` | Frame and request schemas with attachment cap enforcement |
+| `web/protocol/src/schemas/catalog.ts` | Model, provider, resource, workspace response schemas |
+| `web/protocol/src/schemas/settings.ts` | Pi settings schemas |
+| `web/protocol/src/schemas/shared.ts` | Base enums and the OpenAPI-patched zod instance |
+| `web/protocol/src/openui-artifact.ts` | HTML artifact validator, CSP constant, 1 MiB cap |
+| `web/protocol/src/openui-prompt.ts` | OpenUI prompt builder |
+| `web/protocol/src/openui-signatures.ts` | Generated component signature spec |
+| `web/protocol/src/provider-catalog.ts` | Provider catalog, instance id helpers, env scrub lists |
+| `web/protocol/src/model-patterns.ts` | Enabled-model pattern matching |
+| `web/protocol/src/session-label.ts` | Session label secret redaction |
+| `web/protocol/src/index.ts` | Public export barrel |
+| `web/protocol/package.json` | Package manifest with per-module subpath exports |
+
+## Related
+
+- [Packages overview](packages) for workspace layout and dependency direction
+- [Architecture](overview--architecture) for where the protocol sits in the layer map
+- [Web API](api--web-api) for the HTTP endpoints consuming these types
+- [OpenUI artifacts](features--openui-artifacts) and [Security](security) for artifact rendering policy

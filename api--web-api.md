@@ -1,192 +1,201 @@
-# Fleet Web HTTP API
+# Web API
 
 Active contributors: Zachary BENSALEM
 
-The Fleet Web HTTP API is the wire surface between the browser UI
-(`web/app`) and the engine adapter (`web/server`). Every endpoint is a thin
-TanStack Start route under `web/app/src/routes/api/` delegating to a
-process-agnostic `Request -> Response` handler in
-`web/server/src/handlers/`, which drives the in-process `PrimeBridge`
-singleton (`web/server/src/prime-bridge.ts`). There is no authentication
-layer; the dev server binds to `127.0.0.1`.
+Full endpoint reference for the Fleet HTTP API. Routes live in
+`web/app/src/routes/api/**` as TanStack Start server handlers; each delegates
+to a `handle*` function in `web/server/src/handlers/**`. The in-repo source of
+truth for this surface is `web/app/ARCHITECTURE.md`; protocol types are
+defined in `web/protocol/src/chat-protocol.ts` and
+`web/protocol/src/fleet-contract.ts`.
 
-Handler internals (bridge, ring buffers, dialogs, sidecar stores) are covered
-in [packages/web-server.md](packages--web-server); end-to-end streaming
-behavior is in [features/streaming-chat.md](features--streaming-chat);
-how this differs from the daemon surface is in
-[index.md](api) and [overview/architecture.md](overview--architecture).
+All non-streaming endpoints return JSON. Errors come back as
+`{ message: string }` through `wrapApiHandler`
+(`web/server/src/wrap-api-handler.ts`), with HTTP status taken from
+`error.status` when present (400/404/413 etc.) and 500 otherwise. Local
+filesystem paths are redacted from error messages by `safeErrorMessage`.
+There is no authentication; the server binds to loopback only (see
+[Security](security)).
 
-## Framing conventions
+## Chat turn lifecycle
 
-### Error envelope (`web/server/src/wrap-api-handler.ts`)
+| Method | Path | Purpose | Request | Response | Status codes |
+| --- | --- | --- | --- | --- | --- |
+| POST | `/api/chat` | Run one turn as an NDJSON stream | JSON `ChatRequest`: `sessionId`, `message`, optional `model`, `mode` (`agent`/`plan`/`harness`), `openUI`, `openUIArtifact`, `attachments` (≤16, ≤100 MiB uploads), `planAction` (`execute`/`refine`), `streamingBehavior` (`steer`/`followUp`) | `application/x-ndjson` stream of `ChatStreamEvent` frames | 400 missing `message`/`sessionId`; 404 unknown session; 413 attachment limit; stream closes on `done`/`error` frame |
+| POST | `/api/chat/abort` | Abort the active run and cancel pending dialogs | `{ sessionId }` | `{ ok: true, sessionId }` | 400 missing sessionId |
+| POST | `/api/chat/question` | Answer a pending dialog (confirm/select/input/questions) | `ChatQuestionAnswerRequest`: `sessionId`, `toolCallId`, `answer` (`ChatQuestionAnswer`: kind `single`/`multi`/`text`/`skip`/`questions`) | `{ ok: true }` | 400 missing ids; 404 dialog no longer active |
 
-Every handler runs inside `wrapApiHandler`, which catches thrown errors and
-returns:
+`POST /api/chat` resumes the session on the fly if it is not attached
+(`bridge.getSession` falls back to `resumeSessionById`). Uploaded attachments
+are validated against the managed store; images become image content parts,
+text/JSON files are inlined as `<attachment>` context, workspace attachments
+become `[Workspace attachment: <path>]` markers. Backend session commands
+(`/compact`, `/refine`, `/goal`, `/autonomous`) are detected in the message
+text: the turn stream then carries only a `start` frame plus one synthetic
+`done` frame with `requestKind: "session-command"`, while live frames flow on
+the SSE channel. The `start` frame carries `adapterCapabilities`
+(`FLEET_ADAPTER_CAPABILITIES`); `done` frames carry the session
+`presentation` (`PrimeAgentSessionPresentation`).
 
-```json
-{ "message": "<error message>" }
-```
+## Session management
 
-with status taken from `error.status` when it is a number in `[400, 600]`,
-otherwise `500`. Consequences worth knowing:
+| Method | Path | Purpose | Request | Response | Status codes |
+| --- | --- | --- | --- | --- | --- |
+| POST | `/api/chat/new` | Create a session in a project | `ChatNewRequest`: optional `projectId` (defaults to the project owning the server cwd), `thinkingLevel`, `mode`, `model`, `openUI` | `{ session: { sessionId, projectId }, messages: [], planPresentations: [], presentation }` | 200 |
+| POST | `/api/chat/resume` | Reattach a persisted session | `{ sessionId }` + `ChatSessionMetadata` (`projectId`, `openUI`) | `{ session, messages, planPresentations, presentation }` (`ChatSessionResponse`) | 400 missing sessionId; 404 unknown session |
+| GET | `/api/chat/session` | Fetch one session with hydrated transcript | `?sessionId=` required; `?projectId=` forces a project-scoped resume; `?openUI=true` | Same shape as resume | 400/404 |
+| GET | `/api/chat/sessions` | Session picker rows | `?projectId=` filters by project | `{ sessions: ChatSessionInfo[] }` with `status` (`idle`/`running`/`interrupted`/`failed`), `messageCount`, `firstMessage` | 200 |
+| PATCH | `/api/chat/sessions` | Rename a session | `{ sessionId, title }` (title 1-200 chars) | `{ ok: true, sessionId, title }` | 404 unknown session |
+| DELETE | `/api/chat/sessions` | Delete a session (terminates the daemon worker first, then deletes the session file, attachments, and plan sidecars) | `{ sessionId }` in the request body | `{ ok: true, sessionId }` | 404 unknown session |
 
-- Explicit `Response.json({ message }, { status })` branches in handlers
-  produce clean 400/404/409/413 responses.
-- Zod `.parse()` failures (`web/protocol/src/schemas/*.ts`) have no `status`,
-  so they surface as `500` with the Zod issue text. Several handlers soften
-  this with `request.json().catch(() => ({}))`, which turns a malformed body
-  into an empty object before parsing.
-- `badRequest()` helpers in
-  `web/server/src/handlers/chat-providers.ts` attach `status: 400` to plain
-  errors so they map through the wrapper correctly.
+Note the GET overload on `/api/chat/session`: when the query string contains
+`attachmentId`, the same route dispatches to the attachment download handler
+(see [Attachments](#attachments--artifacts--plan) below).
 
-### NDJSON turn stream (`POST /api/chat`)
+## Models & settings
+
+| Method | Path | Purpose | Request | Response | Status codes |
+| --- | --- | --- | --- | --- | --- |
+| POST | `/api/chat/model` | Set the model for a session | `{ sessionId, model: { provider, id } }` | `{ ok: true }` | 200 |
+| GET | `/api/chat/models` | Model catalog | `?projectId=` selects settings scope; `?scope=all` disables the auth + enabled-pattern filter | `ChatModelsResponse`: `models` (`ChatModelInfo[]` with `key`, `reasoning`, `available`, `thinkingLevels`, `defaultThinkingLevel`), optional `selectedModelKey`/`defaultProvider`/`defaultModel`/`defaultThinkingLevel`, `diagnostics` | 200 |
+| POST | `/api/chat/models/discover` | Probe an OpenAI-compatible provider's `/v1/models` | `{ providerId }` | `ChatModelsDiscoverResponse`: `{ providerId, models }`; discovered ids are persisted into `models.json`. Empty array on missing key/base URL/non-OCC api/fetch failure | 200 |
+| GET | `/api/chat/settings` | Resolved Prime settings for a project | `?projectId=` | `ChatSettingsResponse`: `effective` (`ChatPiSettings`: compaction, retry, defaults, steering/follow-up modes, extensions, skills, prompts, themes, packages, transport), `project` overrides, `projectPath` label, `updateImpact`, `diagnostics` | 200 |
+| PATCH | `/api/chat/settings` | Persist settings via `SettingsManager` | `ChatSettingsUpdateRequest`: `{ settings: ChatPiSettingsUpdate }` | Same `ChatSettingsResponse` after applying the patch | 200 |
+
+## Providers
+
+| Method | Path | Purpose | Request | Response | Status codes |
+| --- | --- | --- | --- | --- | --- |
+| GET | `/api/chat/providers` | Provider catalog: built-ins plus custom/OCC entries from `models.json`, with auth status | none | `{ providers: ChatProviderInfo[] }` (`id`, `name`, `envVarName`, `isConfigured`, optional `authType`/`supportsOAuth`/`providerFamily`/`api`/`baseUrl`/`modelIds`/`discoverable`) | 200 |
+| POST | `/api/chat/providers` | Store credentials or register a custom provider | `ChatProviderUpdateRequest`: `providerId`, `apiKey`, optional `baseUrl`/`modelId`/`models`/`displayName`/`api`/`createOccInstance`. `providerId: "custom"` or `openai-chat-completions` + `createOccInstance` allocates a new id (`custom+<slug>` / OCC instance) | `ChatProviderUpdateResponse`: `{ success: true, providers }` | 400 missing displayName/baseUrl/model ids or unsupported api |
+| DELETE | `/api/chat/providers` | Remove credentials; unregisters custom/OCC entries from `models.json` | `ChatProviderRemoveRequest`: `{ providerId }` | `ChatProviderRemoveResponse`: `{ success: true, providers }` | 200 |
+| POST | `/api/chat/providers/oauth` | Start, poll, continue, or cancel an interactive OAuth login (device-code or pasted-redirect flows) | `ChatProviderOAuthLoginRequest`: `{ providerId }` to start; `{ loginId }` to poll; `{ loginId, promptAnswer }` to continue; `{ loginId, cancel: true }` to cancel | `ChatProviderOAuthLoginResponse`: `status` (`waiting`/`success`/`error`), `loginId`, optional `authUrl`/`userCode`/`instructions`/`prompt`/`error`/`providers`. Logins expire after 16 minutes | 400 cancel without loginId, unknown OAuth provider |
+
+## Resources & commands
+
+| Method | Path | Purpose | Request | Response | Status codes |
+| --- | --- | --- | --- | --- | --- |
+| GET | `/api/chat/resources` | Skills, prompts, themes, extensions, agents files, packages for a project | `?projectId=` | `ChatResourcesResponse` + `diagnostics` from resource loading | 200 |
+| GET | `/api/chat/commands` | Slash-command autocomplete: builtins plus skill/prompt/extension commands | `?projectId=` | `ChatCommandsResponse`: `{ commands: ChatSlashCommandInfo[], diagnostics }` | 200 |
+| POST | `/api/chat/command` | Execute a session slash command server-side | `{ sessionId, command, args? }`; commands: `session`, `name`, `context`, `system-prompt`, `export`, `reload`, `tree`, `fork`, `clone` | `{ ok: true, …command-specific fields }` (e.g. `usage`, `systemPrompt`, `tree`, fork result) | 400 missing args where required; 404 unknown command |
+
+## Attachments, artifacts & plan
+
+| Method | Path | Purpose | Request | Response | Status codes |
+| --- | --- | --- | --- | --- | --- |
+| POST | `/api/chat/session` | Upload turn attachments (multipart form) | `multipart/form-data`: `sessionId` + one or more `files` | `{ attachments: UploadedAttachment[] }` (attachmentId, name, mimeType, size). Failed sibling writes are rolled back | 400 no files; 404 unknown session; 413 >100 MiB per turn (25 MiB per file) |
+| GET | `/api/chat/session?attachmentId=` | Download a managed attachment | `?sessionId=&attachmentId=` | Raw bytes with `Content-Type`, inline `Content-Disposition`, `nosniff` | 404 unknown session or attachment |
+| PUT | `/api/chat/artifacts` | Upsert a validated OpenUI HTML artifact into the session presentation | `ChatOpenUIArtifactUpsertRequest`: `sessionId`, `assistantMessageId`, `artifactIndex`, `artifact` (`OpenUIHtmlArtifactPayload`, sanitized + ≤1 MB) | `ChatOpenUIArtifactUpsertResponse`: `{ artifact: PrimeAgentArtifact, presentation }` | 400 invalid payload or sanitization failure; 404 unknown session; 409 no assistant message to associate |
+| PUT | `/api/chat/session` | Upsert a durable Plan-mode presentation sidecar | `ChatPlanPresentationUpsertRequest`: `sessionId`, `presentation` (`ChatPlanPresentation` with `assistantMessageId`, optional `clientMessageId`, typed `ChatPlanState`) | `{ presentation: ChatPlanPresentation }` | 404 unknown session; 409 association failure |
+
+## Projects
+
+| Method | Path | Purpose | Request | Response | Status codes |
+| --- | --- | --- | --- | --- | --- |
+| GET | `/api/projects` | All projects with session counts and session rows (titles redacted of secrets) | none | `ProjectListResponse`: `{ projects: ProjectSummary[], sessions }` | 200 |
+| POST | `/api/projects` | Register a directory as a project | `ProjectCreateRequest`: `path` or `directoryToken`, optional `name` | `{ project: ProjectSummary }` | 201; 400 neither path nor token |
+| PATCH | `/api/projects` | Rename a project | `?projectId=` + `{ name }` (1-256 chars) | `{ project: ProjectSummary }` | 200 |
+| DELETE | `/api/projects` | Unregister a project (directory untouched) | `?projectId=` | `{ project }` | 200 |
+| GET | `/api/projects/browse` | Browse directories with opaque tokens (10-minute TTL) | `?path=` for the first level, `?token=` to descend | `ProjectDirectoryBrowseResponse`: `pathLabel`, `directoryToken`, `parentToken`, `entries` | 200 |
+| POST | `/api/projects/fork` | Fork a session into another project | `{ sessionId, targetProjectId }` | `{ sessionId, projectId }` | 201 |
+
+`ProjectId` is opaque and server-owned (`web/server/src/project-registry.ts`,
+persisted in `fleet-projects.json`); the browser must never derive paths from
+it. Session-to-project mapping is resolved through the registry, not through
+session metadata alone.
+
+## Workspace
+
+| Method | Path | Purpose | Request | Response | Status codes |
+| --- | --- | --- | --- | --- | --- |
+| GET | `/api/workspace/tree` | Bounded read-only file tree of the project root | `?projectId=` | `WorkspaceTreeResponse`: `{ root }` (display label only), `nodes` (`WorkspaceTreeNode[]`), `diagnostics`. Ignores dot-dirs and `node_modules`-style dirs; max depth 10, 100 entries per dir | 200 |
+| GET | `/api/workspace/file` | Preview one file | `?projectId=` + `?path=` (workspace-relative) | `WorkspaceFileResponse`: `path`, `name`, `content`, `mediaType`, `size`, `status` (`ok`/`too-large` >1 MiB/`unsupported` for binary) | 400 empty path; 403 path escapes root; 404 not found |
+| GET | `/api/workspace/browse` | Disabled | none | `{ message }` pointing at `/api/projects/browse` | 410 Gone |
+| POST | `/api/workspace/root` | Rejected | none | `{ message: "The workspace root is fixed when Fleet starts" }` | 405 |
+
+## Health
+
+| Method | Path | Purpose | Request | Response | Status codes |
+| --- | --- | --- | --- | --- | --- |
+| GET | `/api/health` | Liveness + IPython kernel readiness for a project | `?projectId=` | `{ ok: true, kernel, uptimeMs }` | 200 |
+
+## NDJSON turn stream (`POST /api/chat`)
+
+Each line is one JSON `ChatStreamEvent` frame
+(`web/protocol/src/chat-protocol.ts`, validated by `ChatStreamEventSchema`;
+full reference in [ChatStreamEvent](primitives--chat-stream-event)).
+
+| Frame | Role |
+| --- | --- |
+| `start` | First frame: message id (`id`), `runId`, `sessionId`, optional `requestKind` (`session-command`), `adapterCapabilities` |
+| `delta` | Streamed assistant text chunk |
+| `tool` | Tool part update (`ChatToolPart`, status transitions) |
+| `rlm` | Recursive language model child activity (`PrimeAgentRlmChild`, optional `tree`) |
+| `plan` | Plan-mode state (`mode`, `executing`, `completed`/`total`, `todos`) |
+| `state` | Lifecycle signals (`agent_start`/`agent_end`/`agent_settled`/`turn_start`/`turn_end`/`message_start`/`message_end`) |
+| `queue` | Steering / follow-up queue contents |
+| `reasoning` | Controlled reasoning presentation (`reasoning-summary-v1`; raw thinking is never forwarded) |
+| `presentation` | Session presentation snapshot (`PrimeAgentSessionPresentation`) |
+| `message` | Full message replacement |
+| `payload` | Single payload part update |
+| `compaction` | Context compaction `start`/`end` with token stats |
+| `retry` | Provider retry `start`/`end` with attempt metadata |
+| `thinking` | Legacy frame from older adapters; current adapters never emit it and browsers ignore it |
+| `done` | Terminal success: final `ChatMessage`, optional `presentation`, `sessionReset` flag |
+| `error` | Terminal failure: `message`, optional `code`/`error` (`FleetErrorEnvelope` with typed `code` and `remediation`) |
 
 Response headers: `Content-Type: application/x-ndjson; charset=utf-8`,
-`Cache-Control: no-cache, no-store`, `Connection: keep-alive`,
-`X-Accel-Buffering: no`. Each frame is one JSON object per line
-(`JSON.stringify(frame)` followed by `\n`). Frame types are the
-`ChatStreamEvent` union in `web/protocol/src/chat-protocol.ts`:
+`Cache-Control: no-cache, no-store`, `X-Accel-Buffering: no`. The stream
+closes on the first `error` frame or the first `done` frame without
+`sessionReset` (a reattachment `done` with `sessionReset` is not terminal).
 
-| Order | Type | Notes |
-| ----- | ---- | ----- |
-| first | `start` | Carries `id` (assistant message id), `runId`, `sessionId`, optional `requestKind: "session-command"`, and `adapterCapabilities` (`FLEET_ADAPTER_CAPABILITIES`: `protocolVersion: 1`, `schemaRevision: 1`, features `["reasoning-summary-v1"]`). |
-| middle | `delta`, `tool`, `plan`, `state`, `queue`, `presentation`, `message`, `reasoning`, `compaction`, `retry` | Mixed content/lifecycle frames. Legacy `thinking` frames may still appear; browsers ignore them. |
-| last | `done` or `error` | Stream closes after either. `done` carries the final `ChatMessage`. |
+## SSE channel (`GET /api/chat/events`)
 
-Details encoded in `web/server/src/handlers/chat.ts`:
+`handleChatEventsGet` (`web/server/src/handlers/chat-events.ts`) opens a
+`text/event-stream` response for one session (`?sessionId=` required, 400
+otherwise). Contract:
 
-- `streamingBehavior` defaults to `"steer"`; `"followUp"` queues instead.
-  Only a queued steer/follow-up may continue the active assistant bubble;
-  a normal send always gets a fresh message id (`chooseChatStartId`).
-- Requests parsed as backend session commands (`name`, `context`,
-  `system-prompt`, `export`, `tree`, `fork`, `clone` — see
-  `web/server/src/session-commands.ts`) do not forward live turn frames;
-  their POST response ends with a synthetic `done` carrying
-  `requestKind: "session-command"` and the command result as message text.
-- Workspace attachments become `[Workspace attachment: <path>]` context
-  lines; image uploads are inlined as base64 image content; text uploads are
-  wrapped in `<attachment>` blocks.
+- **Connected frame.** The first event is always
+  `{ type: "connected", sessionId, adapterCapabilities }`. Capabilities are
+  re-advertised here because the NDJSON `start` frame is never ring-buffered,
+  so a reconnecting client would otherwise lose them.
+- **Replay via Last-Event-ID.** The `Last-Event-ID` header (or `?lastEventId=`
+  fallback) is a per-session ring-buffer sequence number. The server replays
+  all frames with `seq > lastEventId` from a 500-entry in-memory ring buffer
+  (`web/server/src/ring-buffer.ts`), tagging each SSE event with `id: <seq>`.
+  Sequence numbers are in-memory only and do not survive server restarts.
+- **Overflow = resync-required.** If the cursor is behind the oldest retained
+  entry, the server emits a
+  `{ type: "state", state: { name: "agent_settled", message: "resync-required" } }`
+  frame. Clients must rehydrate via `GET /api/chat/session` instead of
+  trusting partial replay.
+- **First-connect filtering.** With cursor 0, answered `tool-Question` frames
+  still in the buffer are skipped; only dialogs currently pending in the
+  `PendingDialogRegistry` are replayed (`shouldReplaySseEvent` in
+  `web/server/src/sse-replay.ts`).
+- **Heartbeat.** A `: heartbeat` comment every 15 seconds keeps the
+  connection alive.
 
-### SSE event channel (`GET /api/chat/events`)
+Browser reconnect behavior (EventSource per session, sessionStorage-persisted
+cursor, NDJSON authoritative during an active turn) is documented in
+[Streaming chat](features--streaming-chat).
 
-Response headers mirror the NDJSON ones with
-`Content-Type: text/event-stream; charset=utf-8`. Wire format per event:
+## Key source files
 
-```
-id: <seq>
-event: message
-data: <one JSON ChatStreamEvent>
-
-```
-
-Semantics implemented in `web/server/src/handlers/chat-events.ts` and
-`web/server/src/ring-buffer.ts`:
-
-- On connect the server writes an unsequenced `connected` frame containing
-  `sessionId` and `adapterCapabilities` (the NDJSON `start` frame is never
-  ring-buffered, so reconnecting clients would otherwise lose it).
-- Live frames are appended to a per-session `RingBuffer` (capacity 500,
-  monotonic `seq` starting at 1) and flushed to listeners.
-- Reconnect cursor: the `Last-Event-ID` header, falling back to a
-  `?lastEventId=` query parameter. The server replays buffered entries with
-  `seq > cursor`.
-- Cursor `0` (fresh client): still-pending `tool-Question` frames are
-  replayed, already-answered ones are filtered out
-  (`web/server/src/sse-replay.ts`).
-- Overflow (cursor behind the oldest retained entry): the server emits an
-  unsequenced `{type: "state", state: {name: "agent_settled", message:
-  "resync-required"}}` frame; clients fall back to `GET /api/chat/session`
-  for a full refetch.
-- A `: heartbeat` comment is sent every 15 seconds. Client disconnect aborts
-  the stream via `request.signal`.
-
-## Endpoint reference
-
-Verified against `web/app/src/routes/api/**/*.ts` and their
-`web/server/src/handlers/*` targets.
-
-### Turn streaming
-
-| Method | Path | Purpose | Request | Response / errors |
-| ------ | ---- | ------- | ------- | ----------------- |
-| POST | `/api/chat` | Run one agent turn; returns the NDJSON stream above. | JSON `ChatRequest`: `sessionId` (required, else 400), `message` string (required, else 400), `model?` `{provider, id, thinkingLevel?}`, `mode?` (`agent\|plan\|harness`), `openUI?`, `attachments?` (max 16, uploads capped at 100 MiB per turn), `planAction?` (`execute\|refine`), `streamingBehavior?` (`steer\|followUp`). Unknown sessions resolve via `resumeSessionById` or 404. Attachment problems: 400 unknown attachment, 400/413 validation. | NDJSON `ChatStreamEvent[]` |
-| GET | `/api/chat/events` | SSE push channel + ring-buffer replay. | Query `sessionId` (required, else 400), optional `lastEventId`; `Last-Event-ID` header preferred. | SSE frames per framing section |
-| POST | `/api/chat/abort` | Abort the running turn and cancel pending dialogs. | JSON `{sessionId}` (required, else 400). | `{ok: true, sessionId}` |
-| POST | `/api/chat/question` | Answer a pending tool-Question dialog. | JSON `ChatQuestionAnswerRequest`: `sessionId`, `toolCallId`, `answer` `{kind: single\|multi\|text\|skip, questionId?, selectedIds?, text?}`. Missing ids: 400. Inactive/expired question (60 s registry timeout): 404 `{ok: false, message}`. | `{ok: true}` |
-
-### Session lifecycle
-
-| Method | Path | Purpose | Request | Response / errors |
-| ------ | ---- | ------- | ------- | ----------------- |
-| POST | `/api/chat/new` | Create a project-scoped session. | JSON `ChatNewRequest`: `projectId?`, `thinkingLevel?`, `mode?`, `model?`. Without `projectId` the default cwd's project is reused or registered. IPython kernel readiness is warmed in the background. | `{session: {sessionId, projectId}, messages: [], planPresentations: [], presentation}` |
-| POST | `/api/chat/resume` | Hydrate an existing session. | JSON `{sessionId}`. Missing: 400; unknown: 404. | `ChatSessionResponse`: `{session, messages, planPresentations, presentation}` |
-| GET | `/api/chat/session` | One session + messages. | Query `sessionId` (required, else 400). Unknown: 404. With `attachmentId` instead, see attachments row. | `ChatSessionResponse` (same shape as resume) |
-| GET | `/api/chat/sessions` | Session picker rows. | Optional `?projectId=` filter. Rows carry `title` (name, first message, or id prefix), ISO timestamps, `status` (`idle\|running\|interrupted\|failed`), `messageCount`, `firstMessage`. | `{sessions: ChatSessionInfo[]}` |
-| PATCH | `/api/chat/sessions` | Rename a session. | JSON `{sessionId, title}` (title trimmed, 1..200 chars). Unknown: 404. | `{ok: true, sessionId, title}` |
-| DELETE | `/api/chat/sessions` | Delete a session. | JSON `{sessionId}`. Unknown: 404. | `{ok: true, sessionId}` |
-| POST | `/api/chat/model` | Set session model. | JSON `{sessionId, model: {provider, id}}`. | `{ok: true}` |
-| PUT | `/api/chat/session` | Upsert a durable Plan-mode presentation. | JSON `ChatPlanPresentationUpsertRequest`. Associates the record with a hydrated assistant message id; unassociatable: 409. | `{presentation: ChatPlanPresentation}` |
-| POST | `/api/chat/session` | Upload managed attachments. | Multipart form: `sessionId` + `files` (total <= 100 MiB, else 413). Failed batches roll back sibling writes. | `{attachments: UploadedAttachment[]}` |
-| GET | `/api/chat/session?attachmentId=` | Download one managed attachment. | Query `sessionId` + `attachmentId` (UUID). Unknown session/attachment: 404. | Raw bytes with `Content-Type`, inline `Content-Disposition`, `Cache-Control: private, no-store` |
-| POST | `/api/chat/command` | Backend slash-command execution. | JSON `{sessionId, command, args?}`. Supported: `session`, `name`, `context`, `system-prompt`, `export`, `reload`, `tree`, `fork` (requires entry id), `clone`. Unknown command: 404; missing args for `name`/`fork`: 400. | `{ok: true, ...command-specific}` |
-
-### Models, providers, settings
-
-| Method | Path | Purpose | Request | Response / errors |
-| ------ | ---- | ------- | ------- | ----------------- |
-| GET | `/api/chat/models` | Model catalog. | Query `scope=all\|enabled` (default `enabled` filters to providers with configured auth plus `enabledModels` patterns). Includes thinking levels, context window, availability, defaults, `selectedModelKey`. | `ChatModelsResponse` |
-| POST | `/api/chat/models/discover` | Probe an OpenAI-compatible `/v1/models` endpoint (OCC-family custom providers only). | JSON `{providerId}`. Any failure (missing key, non-OCC api, fetch error, timeout 10 s) yields `{providerId, models: []}` rather than an error. Discovered ids persist into `models.json`. | `{providerId, models: ChatModelInfo[]}` |
-| GET | `/api/chat/providers` | Provider catalog + credential status (builtin, custom `custom+<slug>`, OCC instances). | none | `{providers: ChatProviderInfo[]}` |
-| POST | `/api/chat/providers` | Store credentials; register/update custom providers in `models.json`. | JSON `ChatProviderUpdateRequest`: `providerId`, `apiKey`, `baseUrl?`, `modelId?`, `displayName?`, `createOccInstance?`, `api?`, `models?`. `displayName` required when creating instances; http(s) `baseUrl` enforced (400 otherwise). | `{success: true, providers}` |
-| DELETE | `/api/chat/providers` | Remove credentials; drop `models.json` entries for managed providers. | JSON `{providerId}`. | `{success: true, providers}` |
-| POST | `/api/chat/providers/oauth` | Start/poll/continue/cancel interactive OAuth login. | JSON `{providerId, loginId?, promptAnswer?, cancel?}`. Cancel without `loginId`: 400; unknown OAuth provider: 400. Device-code flows return `authUrl` + `userCode`; callback flows accept `promptAnswer`. | `ChatProviderOAuthLoginResponse`: `{status: waiting\|success\|error, loginId?, authUrl?, userCode?, instructions?, prompt?, error?, providers?}` |
-| GET | `/api/chat/settings` | Resolved effective settings for a project. | Optional `?projectId=` (default cwd otherwise). | `{diagnostics, effective: ChatPiSettings, project, projectPath, updateImpact}` |
-| PATCH | `/api/chat/settings` | Persist settings via the engine `SettingsManager`. | JSON `{settings: Partial<ChatPiSettingsUpdate>}`. Returns the rebuilt response. | Same shape as GET |
-
-### Resources and commands
-
-| Method | Path | Purpose | Request | Response / errors |
-| ------ | ---- | ------- | ------- | ----------------- |
-| GET | `/api/chat/resources` | Skills, prompts, themes, extensions, AGENTS files, package sources for a project. | Optional `?projectId=`. | `{packages, skills, prompts, extensions, themes, agentsFiles, diagnostics}` |
-| GET | `/api/chat/commands` | Slash-command autocomplete: builtin table plus skill (`skill:<name>`), prompt, and extension commands. | Optional `?projectId=`. Skill commands honor the `enableSkillCommands` setting. | `{commands: ChatSlashCommandInfo[], diagnostics}` |
-
-### Projects
-
-| Method | Path | Purpose | Request | Response / errors |
-| ------ | ---- | ------- | ------- | ----------------- |
-| GET | `/api/projects` | Registry listing plus all sessions with project assignments (titles/first messages secret-redacted). | none | `{projects: ProjectSummary[], sessions: [...]}` |
-| POST | `/api/projects` | Register a project. | JSON `{path? \| directoryToken?, name?}` (one of path/token required). | 201 `{project: ProjectSummary}` |
-| PATCH | `/api/projects` | Rename a project. | Query `?projectId=`, JSON `{name}` (1..256 chars). | `{project}` |
-| DELETE | `/api/projects` | Unregister a project. | Query `?projectId=`. | `{project}` |
-| GET | `/api/projects/browse` | Opaque-token directory picker for registration. | Query `path?` or `token?`. | `{pathLabel, directoryToken, parentToken, entries: [{directoryToken, name, pathLabel, hasChildren}]}` |
-| POST | `/api/projects/fork` | Fork a session into another project. | JSON `{sessionId, targetProjectId}`. | 201 `{sessionId, projectId}` |
-
-### Workspace browsing
-
-Workspace roots are server-owned; the browser only ever sees labels and
-workspace-relative paths (`web/server/src/project-request.ts`,
-`web/server/src/workspace-paths.ts`).
-
-| Method | Path | Purpose | Request | Response / errors |
-| ------ | ---- | ------- | ------- | ----------------- |
-| GET | `/api/workspace/tree` | Shallow workspace tree (depth 3, 100 entries per directory, dotfiles and build dirs skipped). | Optional `?projectId=` selects the root. Read failures collect into `diagnostics`. | `{root: <safe label>, nodes: WorkspaceTreeNode[], diagnostics}` |
-| GET | `/api/workspace/file` | File preview. | Query `path` (required, else 400), optional `?projectId=`. Outside root: 403; missing/not a file: 404/400. Over 1 MiB: `status: "too-large"` with empty content; binary sample: `status: "unsupported"`. | `WorkspaceFileResponse` |
-| GET | `/api/workspace/browse` | Disabled legacy root switcher. | any | 410 `{message}` directing callers to `/api/projects/browse` |
-| POST | `/api/workspace/root` | Disabled root rebinding. | none | 405 `{message: "The workspace root is fixed when Fleet starts"}` |
-
-### Health
-
-| Method | Path | Purpose | Request | Response |
-| ------ | ---- | ------- | ------- | -------- |
-| GET | `/api/health` | Liveness plus per-cwd IPython kernel readiness. | Optional `?projectId=`. | `{ok: true, kernel: {ok, reason?}, uptimeMs}` |
-
-## Capability negotiation
-
-Both the NDJSON `start` frame and the SSE `connected` frame advertise
-`FLEET_ADAPTER_CAPABILITIES` from `web/protocol/src/chat-protocol.ts`
-(`protocolVersion: 1`, `schemaRevision: 1`, feature
-`reasoning-summary-v1`). Browsers gate optional behavior on features they
-recognize and tolerate unknown ones; this is separate from (and unrelated
-to) the daemon's `DAEMON_PROTOCOL_VERSION` machinery described in
-[daemon-protocol.md](api--daemon-protocol).
+| File | Role |
+| --- | --- |
+| `web/app/src/routes/api/chat.ts` | POST /api/chat route |
+| `web/app/src/routes/api/chat/events.ts` | SSE route |
+| `web/app/src/routes/api/chat/session.ts` | GET/POST/PUT overload: session fetch, attachment upload, plan presentation |
+| `web/app/src/routes/api/chat/sessions.ts` | GET/PATCH/DELETE session list and mutations |
+| `web/app/src/routes/api/chat/providers.ts`, `web/app/src/routes/api/chat/providers/oauth.ts` | Provider routes |
+| `web/app/src/routes/api/projects.ts`, `web/app/src/routes/api/projects/browse.ts`, `web/app/src/routes/api/projects/fork.ts` | Project routes |
+| `web/app/src/routes/api/workspace/tree.ts`, `web/app/src/routes/api/workspace/file.ts`, `web/app/src/routes/api/workspace/browse.ts`, `web/app/src/routes/api/workspace/root.ts` | Workspace routes |
+| `web/app/src/routes/api/health.ts` | Health route |
+| `web/server/src/handlers/*.ts` | One handler file per endpoint group |
+| `web/server/src/wrap-api-handler.ts` | Error boundary + path redaction |
+| `web/server/src/sse-replay.ts` | SSE replay filtering and legacy-entry normalization |
+| `web/server/src/ring-buffer.ts` | 500-frame per-session replay buffer |
+| `web/protocol/src/chat-protocol.ts` | All wire types referenced above |
+| `web/protocol/src/fleet-contract.ts` | `SessionIdSchema`, `ProjectIdSchema`, attachment limits, `ChatToolPart` |
+| `web/app/ARCHITECTURE.md` | In-repo source of truth for the wire surface |

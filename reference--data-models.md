@@ -1,206 +1,148 @@
 # Data models
 
-The canonical shapes that cross subsystem boundaries. Depth on the two wire
-primitives lives in the dedicated pages
-[AgentMessage](primitives--agent-message) and
-[ChatStreamEvent](primitives--chat-stream-event); this page is the
-field-level reference.
+Active contributors: Zachary BENSALEM
 
-## AgentMessage (engine conversation unit)
+The persistent data structures Fleet owns, where they live, and who reads and writes them. Engine internals (JSONL transcript format, auth and settings schemas) are upstream-owned; Fleet interacts with them through the pinned runtime. Wire request/response shapes are zod-validated in `web/protocol/src/schemas/chat.ts` and documented in [Web API](api--web-api).
 
-Declared in `packages/agent/src/types.ts`:
+## fleet-projects.json
 
-```ts
-export type AgentMessage = Message | CustomAgentMessages[keyof CustomAgentMessages];
+Fleet's project registry, persisted by `web/server/src/project-registry.ts` at `~/.prime/agent/fleet-projects.json`. Atomic writes via temp file + rename; a missing or corrupt file is recoverable (the launch directory is recreated as the initial project).
+
+```json
+{
+  "version": 1,
+  "projects": [
+    {
+      "projectId": "5f3a1b2c-…",
+      "name": "my-project",
+      "canonicalPath": "/Users/me/code/my-project",
+      "createdAt": "2026-08-20T09:12:44.123Z",
+      "updatedAt": "2026-08-28T14:02:00.456Z",
+      "status": "active"
+    }
+  ],
+  "sessionAssignments": {
+    "0195c1e2-…": "5f3a1b2c-…"
+  }
+}
 ```
 
-`Message` comes from `packages/ai/src/types.ts` and is a three-role union.
-All timestamps are Unix milliseconds.
-
-| Role | Fields | Content parts |
+| Field | Type | Notes |
 | --- | --- | --- |
-| `UserMessage` (`role: "user"`) | `content`, `timestamp` | `string` or `(TextContent \| ImageContent)[]` |
-| `AssistantMessage` (`role: "assistant"`) | `api`, `provider`, `model`, `responseModel?`, `responseId?`, `usage`, `stopReason` (`stop \| length \| toolUse \| error \| aborted`), `stopReasonRaw?`, `errorMessage?`, `diagnostics?`, `timestamp` | `(TextContent \| ThinkingContent \| ToolCall)[]` |
-| `ToolResultMessage` (`role: "toolResult"`) | `toolCallId`, `toolName`, `details?`, `isError`, `timestamp` | `(TextContent \| ImageContent)[]` |
+| `version` | `1` | Only version 1 exists; unknown/corrupt payloads fall back to a fresh registry |
+| `projects[].projectId` | `ProjectId` (opaque string, zod `^[A-Za-z0-9][A-Za-z0-9._:-]*$`, max 160) | Server-owned UUID; the browser must never infer a path from it |
+| `projects[].name` | string (1-256) | Defaults to the directory basename; editable via rename |
+| `projects[].canonicalPath` | absolute path, `realpath`-normalized | Symlinks are resolved, so one directory cannot be registered twice |
+| `projects[].createdAt` / `updatedAt` | ISO timestamps | `updatedAt` drives the sidebar sort order |
+| `projects[].status` | `"active" \| "unregistered"` | Unregistering is soft: records stay on disk and re-registering the same path revives them |
+| `sessionAssignments` | `Record<sessionId, ProjectId>` | Session-to-project binding. Populated on first `projectIdForSession` hit (by cwd lookup) and on explicit assignment; stale references to unregistered projects are ignored |
 
-Content part shapes (`packages/ai/src/types.ts`):
+In-memory extras not persisted: directory browse tokens (random UUIDs with a 10-minute TTL mapping to canonical paths, capped at 200 entries per listing) power the "Open project folder" picker.
 
-| Part | Fields |
+## presentation.json
+
+Fleet-owned session presentation sidecar, persisted by `web/server/src/prime-agent-presentation.ts` next to the transcript at `~/.prime/agent/session-artifacts/<sessionId>/presentation.json` (`<sessionId>` is the transcript filename without `.jsonl`). Written atomically (temp file + rename) and always round-tripped through `PrimeAgentSessionPresentationSchema` from `web/protocol/src/chat-protocol.zod.ts`, so a corrupted file silently loads as "no presentation".
+
+The full type lives in [Session presentation](primitives--session-presentation). In short:
+
+```ts
+type PrimeAgentSessionPresentation = {
+  revision: number;
+  sessionName?: string;
+  thinkingLevel?: ChatThinkingLevel;
+  serviceTier?: ChatServiceTier;
+  goal?: PrimeAgentGoal;
+  recap?: string;
+  parent?: PrimeAgentParentSession;
+  rlmTree?: PrimeAgentRlmTree;
+  userBash: Array<PrimeAgentUserBash>;
+  rlmChildren: Array<PrimeAgentRlmChild>;
+  refinements: Array<PrimeAgentRefinement>;
+  artifactRuns: Array<PrimeAgentArtifactRun>;
+};
+```
+
+Presentation ids for browser records (e.g. artifact run ids) are derived with `stablePresentationId`, a FNV-1a hash suffix that keeps ids stable and secret-free.
+
+## Managed attachments
+
+Uploaded attachments, owned by `web/server/src/managed-attachments.ts`. Limits are defined once in `web/protocol/src/fleet-contract.ts`: `MAX_ATTACHMENT_BYTES = 25 MiB` per file, `MAX_TURN_ATTACHMENT_BYTES = 100 MiB` per turn, at most 16 attachments per turn (enforced in `ChatRequestSchema`).
+
+Storage layout, sibling to the session store:
+
+```
+~/.prime/agent/session-attachments/<sessionId>/
+  <attachmentId><ext>      # raw bytes, e.g. 3f2a….pdf
+  <attachmentId>.json      # metadata: { ...UploadedAttachment, dataFile }
+```
+
+| Aspect | Detail |
 | --- | --- |
-| `TextContent` | `{type: "text", text, textSignature?}` |
-| `ThinkingContent` | `{type: "thinking", thinking, thinkingSignature?, redacted?, phase?: "commentary" \| "final_answer"}` |
-| `ImageContent` | `{type: "image", data (base64), mimeType}` |
-| `ToolCall` | `{type: "toolCall", id, name, arguments: Record<string, any>}` |
+| `attachmentId` | `crypto.randomUUID()`, validated as `z.uuid()` in `UploadedAttachmentSchema` |
+| File names | Display name sanitized (control chars stripped, 512-char cap); extension kept only when it matches `.[a-z0-9]{1,12}` |
+| Containment | Both data and metadata paths must stay inside the session root (`contained` check) |
+| Metadata (`UploadedAttachment`) | `{ kind: "upload", attachmentId, name, mimeType, size }`; the on-disk JSON additionally records `dataFile` |
+| Validation at turn time | `validateManagedAttachments` rejects duplicates, unknown ids, and size mismatches between disk and metadata (400), and enforces the 25 MiB / 100 MiB caps (413) |
+| MIME types | Must match `^[\w.+-]+\/[\w.+-]+$` |
+| Lifecycle | Session-scoped: `deleteManagedAttachments` clears the whole session folder; `deleteManagedAttachmentsForSession` removes it when the session itself is deleted |
 
-The second union branch is upstream's extension point: apps declaration-merge
-into `CustomAgentMessages`. The coding agent registers four extra roles in
-`packages/coding-agent/src/core/messages.ts` — `bashExecution` (the `!`
-command), `custom`, `branchSummary`, `compactionSummary`. UI-only roles must
-be filtered/converted by `convertToLlm` before reaching a provider.
+The second attachment kind on the wire is `{ kind: "workspace", relativePath, ... }` (`WorkspaceAttachmentSchema`), which references a file inside the project rather than managed storage.
 
-## JSONL transcript entries
+## Plan presentations
 
-One session is one `<sessionId>.jsonl` under the sessions dir
-(`~/.prime/agent/sessions/` unless redirected; see
-[Configuration](reference--configuration)). Every line is JSON; the first line is the
-header, all later lines are entries.
+Durable plan-mode records owned by `web/server/src/managed-plan-presentations.ts`, stored at `~/.prime/agent/session-plan-presentations/<sessionId>/presentations.json` as a JSON array:
 
-Header (`SessionHeader`, `packages/coding-agent/src/core/session-manager.ts`):
-
-```ts
-{ type: "session", version?: number, id: string, timestamp: string,
-  cwd: string, parentSession?: string, rlmDepth?: number, git?: GitContext }
+```json
+[
+  {
+    "assistantMessageId": "0195c1e2-…-m4",
+    "clientMessageId": "msg_…",
+    "state": {
+      "mode": "plan",
+      "executing": false,
+      "pendingDecision": true,
+      "completed": 2,
+      "total": 5,
+      "todos": [{ "step": 1, "text": "…", "completed": false }],
+      "message": "Awaiting approval"
+    }
+  }
+]
 ```
 
-Every entry extends the envelope `SessionEntryBase`:
+`ChatPlanPresentation` and `ChatPlanState` are defined in `web/protocol/src/chat-protocol.ts` and validated by `ChatPlanPresentationSchema`. Records are keyed by `assistantMessageId` (pattern `<sessionId>-m<index>`); `copyManagedPlanPresentationsForFork` rewrites those ids for forked sessions and drops records whose message index was cut by the fork.
 
-```ts
-{ type: string, id: string, parentId: string | null, timestamp: string }
-```
+## Session store resolution
 
-`parentId` chains entries into a tree; forks create sibling chains, resume
-replays them. Entry types:
+`sessionDirectoryForCwd` in `web/server/src/daemon-runtime.ts` decides where transcripts live, in order:
 
-| `type` | Extra fields |
+1. `PRIME_AGENT_SESSION_DIR` environment variable
+2. `PRIME_AGENT_CODING_AGENT_SESSION_DIR` (legacy alias)
+3. `sessionDir` from the engine settings (`SettingsManager.getSessionDir()`, cwd-scoped; `~` and `~/` are expanded)
+4. Default: `~/.prime/agent/sessions/`
+
+Relative values resolve against the session cwd. Returning an explicit default (instead of whatever a daemon was once started with) keeps a daemon started with a one-off `--session-dir` from hiding sessions from Fleet. Session listing goes through the daemon `list` request against this directory (`listDaemonSessions`), with a fallback session path computed as `<sessionDir>/<sessionId>.jsonl` when a connection reports no file yet.
+
+## Engine JSONL transcripts
+
+Transcripts at `~/.prime/agent/sessions/<sessionId>.jsonl` are owned by the upstream engine (format, versioning, migrations V1→V3). Fleet never parses the JSONL itself. It reads session metadata through the engine's `SessionManager` (open, history, rename, fork, import/export) and lists sessions through the daemon protocol; `web/server/src/session-list.ts` normalizes the rows across `SessionInfo`/`SessionSummary` shapes and Vite HMR boundaries. The engine also keeps a per-session artifact directory (`session-artifacts/<sessionId>/`) that Fleet uses for its `presentation.json` sidecar without touching engine files.
+
+## Wire schemas
+
+All request/response bodies in `web/protocol/src/schemas/` (`chat.ts`, `catalog.ts`, `settings.ts`, `shared.ts`, `misc.ts`) are zod 4 schemas with OpenAPI metadata (via `@asteasolutions/zod-to-openapi`), matching the TypeScript types in `web/protocol/src/chat-protocol.ts`. Core identifiers:
+
+| Schema | Constraint |
 | --- | --- |
-| `message` | `message: AgentMessage` |
-| `thinking_level_change` | `thinkingLevel: string` |
-| `service_tier_change` | `serviceTier` |
-| `model_change` | `provider`, `modelId` |
-| `compaction` | `summary`, `firstKeptEntryId`, `tokensBefore`, `details?`, `fromHook?`, `customInstructions?` |
-| `branch_summary` | `fromId`, `summary`, `details?`, `fromHook?` |
-| `custom` | `customType`, `data?` |
-| `child_usage_attributed` | `targetId`, `childUsage`, `aggregateUsage`, `origin?: "spawn_task" \| "agent_message" \| "direct_user"` |
-| `label` | `targetId`, `label?` |
-| `session_info` | `name?` |
-| `session_state` | `state: {status: "active" \| "archived" \| "crash"}` |
-| `agent_status` | `status: {summary, taskState?: "needs_input" \| "completed", basedOnMessageCount}` |
-| `git_state` | `git: GitContext` |
-| `custom_message` | `customType`, `content: string \| (TextContent \| ImageContent)[]`, `details?`, `display` |
+| `SessionIdSchema` | 1-160 chars, `^[A-Za-z0-9][A-Za-z0-9._:-]*$` |
+| `ProjectIdSchema` | same shape as `SessionIdSchema`; opaque to the browser |
+| `WorkspaceRelativePathSchema` | max 4096, backslashes normalized, rejects absolute paths, NUL bytes, and `..` segments |
+| `ChatRequestSchema` | turn body; attachments capped at 16 entries and 100 MiB of uploads via `superRefine` |
 
-## ChatStreamEvent union (web protocol)
+See [Web API](api--web-api) for the endpoint-level reference.
 
-Browser-facing frame union declared as TypeScript in
-`web/protocol/src/chat-protocol.ts` and mirrored member-for-member by zod
-schemas in `web/protocol/src/schemas/chat.ts` (`ChatStreamEventSchema`). One
-turn = NDJSON lines of this union on `POST /api/chat`, plus SSE replay of the
-same frames.
+## Related
 
-| Member | Key fields |
-| --- | --- |
-| `start` | `id`, `runId`, `sessionId`, `requestKind?: "session-command"`, `sessionReset?`, `diagnostics?`, `adapterCapabilities?: {protocolVersion, schemaRevision, features}` |
-| `delta` | `text`, `messageId?` |
-| `tool` | `part: ChatToolPart`, `messageId?` |
-| `plan` | `mode`, `executing`, `completed`, `total`, `message?`, `state: ChatPlanState` |
-| `state` | `state.name`: `agent_start/end/settled`, `turn_start/end`, `message_start/end` (+ `message?`) |
-| `queue` | `steering: string[]`, `followUp: string[]` |
-| `thinking` | legacy raw-thinking frame; never persisted, current adapters do not emit it |
-| `presentation` | `sessionId`, `presentation: PrimeAgentSessionPresentation` (revision-gated snapshot) |
-| `message` | `message: ChatMessage` (finalized user / image-bearing assistant message) |
-| `reasoning` | `presentation: ChatReasoningPresentation` (gated on `reasoning-summary-v1` capability) |
-| `compaction` | `phase: start` (`reason`) / `phase: end` (+ `aborted`, `willRetry`, `errorMessage?`) |
-| `retry` | `phase: start` (`attempt`, `maxAttempts`, `delayMs`) / `phase: end` (+ `success`, `attempt`, `finalError?`) |
-| `done` | `runId`, `message`, `sessionId` (+ optional `requestKind`, `sessionReset`) |
-| `error` | `message`, `runId?` |
-
-Browser-side message shape: `ChatMessage` = `{id, role: "user" \|
-"assistant", parts: ChatMessagePart[], createdAt?, experimental_attachments?}`
-where parts are `text`, `error`, `image`, or passthrough `ChatToolPart`.
-Full lifecycle rules are in [ChatStreamEvent](primitives--chat-stream-event).
-
-## Zod schema organization (web/protocol/src/schemas/)
-
-Schemas live per domain file; `web/protocol/src/chat-protocol.zod.ts`
-re-exports every exported schema. All fragments import `z` from
-`schemas/shared.ts`, which registers the `.openapi()` extension (zod 4 +
-`@asteasolutions/zod-to-openapi`) before any other module evaluates.
-
-| File | Contents |
-| --- | --- |
-| `shared.ts` | patched `z`, enums (`ChatModeSchema` = agent/plan/harness, `ChatPlanActionSchema`, `ChatThinkingLevelSchema`, `ChatTransportSchema`, `ChatDeliveryModeSchema`), primitives (`nonEmptyStringSchema`, int helpers), `ChatPackageSourceSchema` |
-| `chat.ts` | request/response schemas plus the full stream-event union, `PrimeAgent*` presentation schemas, plan/todo schemas |
-| `catalog.ts` | models, providers + OAuth login, resources, slash commands, workspace tree/file/browse responses |
-| `settings.ts` | `ChatPiSettingsSchema` (editable engine settings subset), `ChatPiSettingsUpdateSchema` (`.strict()` partial), settings response with `updateImpact` |
-| `fleet-contract.ts` | id constraints (`SessionIdSchema`, `ProjectIdSchema` — `[A-Za-z0-9][A-Za-z0-9._:-]*`, max 160), project/session summaries, attachments, workspace-path validation, `ChatToolPart` discriminated union (shell/ipython/file/search/mcp/plan/todo/generic), legacy `ChatEvent` union, limits |
-| `misc.ts` | `ErrorResponseSchema`, `HealthResponseSchema` |
-
-## Persisted fleet records
-
-Three record families persist next to transcripts (all paths relative to the
-sessions dir of a session's workspace):
-
-### Attachments (`web/server/src/managed-attachments.ts`)
-
-Directory `<sessionsDir>/../session-attachments/<sessionId>/`. Each upload is
-a UUID-named data file with sanitized name/extension plus an
-`<attachmentId>.json` metadata sidecar:
-
-```ts
-// UploadedAttachment (web/protocol/src/fleet-contract.ts)
-{ kind: "upload", attachmentId: uuid, name (<=512 chars),
-  mimeType (<=255), size <= MAX_ATTACHMENT_BYTES }
-```
-
-Limits enforced at store and validate time: 25 MiB per attachment
-(`MAX_ATTACHMENT_BYTES`), 100 MiB per turn across uploads
-(`MAX_TURN_ATTACHMENT_BYTES`); size re-verified against the file on disk.
-Workspace attachments are references, not copies:
-`{kind: "workspace", relativePath, name, mimeType?}` with path-containment
-checks.
-
-### Plan presentations (`web/server/src/managed-plan-presentations.ts`)
-
-File `session-plan-presentations/<sessionId>/presentations.json` — an array
-validated item-by-item against `ChatPlanPresentationSchema`; invalid items
-are dropped on load:
-
-```ts
-// ChatPlanPresentation (upserted via PUT /api/chat/plan-presentation)
-{ assistantMessageId: string, clientMessageId?: string,
-  state: ChatPlanState }
-// ChatPlanState
-{ mode: "agent" | "plan" | "harness", executing: boolean,
-  pendingDecision: boolean, completed: number, total: number,
-  todos: {step: number, text: string, completed: boolean}[],
-  message?: string }
-```
-
-Upserts key on `assistantMessageId`; fork/duplicate rewrites ids to the
-forked session's `${sessionId}-mN` indexing and drops out-of-range records.
-
-### Prime Agent presentation (`web/server/src/prime-agent-presentation.ts`)
-
-File `presentation.json` inside the session artifact dir
-(`<sessionsDir>/../session-artifacts/<sessionId>/`, or the engine-managed
-artifact dir when available). Written atomically (tmp file + rename),
-validated by `PrimeAgentSessionPresentationSchema`:
-
-```ts
-{ revision: number,            // monotonic; gates replay
-  sessionName?: string, thinkingLevel?, serviceTier?,
-  goal?: PrimeAgentGoal, recap?: string,
-  userBash: PrimeAgentUserBash[],
-  rlmChildren: PrimeAgentRlmChild[],
-  refinements: PrimeAgentRefinement[],
-  artifactRuns: {id, runId, artifacts: PrimeAgentArtifact[],
-                 startedAt?, endedAt?}[] }
-```
-
-Artifact kinds: `bash | ipython | mcp | generic | diff | rlm | recap |
-refinement`; statuses `running | success | error | cancelled`. Record ids are
-deterministic FNV-hashed `stablePresentationId(seed)` values so browser keys
-stay stable without leaking session internals. Emitted to the browser as
-immutable `presentation` frames and returned hydrated in
-`GET /api/chat/session`.
-
-## Settings schema organization
-
-Engine-side `Settings` is a TypeScript interface only (see
-[Configuration](reference--configuration)); there is no runtime schema in the
-engine. The web surface defines its own zod contract:
-`ChatPiSettingsSchema` exposes exactly the fields the Settings UI may edit
-(compaction, default model/provider/thinking level, delivery modes,
-transport, resource arrays, retry), and `ChatPiSettingsUpdateSchema` is its
-strict partial for PATCH `/api/chat/settings`. Responses carry `diagnostics`,
-`effective`, `project`, `projectPath`, and `updateImpact`
-(`newSessionRecommended`, `resourceReloadRequired`).
+- [Configuration](reference--configuration): env vars and file locations referenced here
+- [Session presentation](primitives--session-presentation): how `presentation.json` content is built and rendered
+- [Web server](packages--web-server): the adapter layer that owns all of the above
+- [Web API](api--web-api): HTTP endpoints that produce and consume these models

@@ -1,96 +1,64 @@
 # Lore
 
-A narrative history of Fleet Prime Agent. Every date below is taken from git history (commit dates, tag creation dates) or from files in this repository. Quantitative backing lives in [by-the-numbers.md](by-the-numbers); the current shape of the system is in [overview/architecture.md](overview--architecture).
+The narrative history of this repo, reconstructed from git. Every date below is a commit or tag timestamp on `origin/main` (HEAD `135138f5a`, collected 2026-08-29). The repo's history is layered: most of its 4,665 commits happened before the Fleet product existed.
 
-## Prehistory: the pi-mono lineage
+## Eras
 
-Before any of this repository existed, the engine's ancestry traces to Mario Zechner's [pi-mono](https://github.com/badlogic/pi-mono). The README acknowledges it directly: "Fleet Prime Agent is powered by [Prime Agent](https://github.com/PrimeIntellect-ai/prime-agent), whose lineage includes pi-mono by Mario Zechner." The `pi-` prefix survives everywhere in the code — packages are published as `@earendil-works/pi-ai`, `@earendil-works/pi-agent-core`, `@earendil-works/pi-tui`, and `@earendil-works/pi-coding-agent` — so the founding name outlived three ownership changes.
+### Era 1: The pi monorepo (Aug 2025 to May 2026)
 
-## The monorepo bootstrap (2025-08-09)
+The first commit `a74c5da11` "Initial monorepo setup with npm workspaces and dual TypeScript configuration" landed 2025-08-09, authored by Mario Zechner. This repo began as pi-mono: an agent monorepo with `packages/agent`, `packages/tui`, and (from 2025-08-17) a unified `packages/ai` ("Create unified AI package with OpenAI, Anthropic, and Gemini support"), plus a `packages/pods` model-doc tree. The very first commits fix a CLI named `pi-agent`, and package renames in the log (`@mariozechner/pi-ai`, `@mariozechner/pi-coding-agent`, `pi-agent` to `pi-agent-core` in Nov 2025) trace the naming. `packages/coding-agent` appeared 2025-10-17 ("Agent package + coding agent WIP"). Activity ramped hard into winter (872 commits in Dec 2025, 1,224 in Jan 2026 per monthly counts on this branch), with pi-mono-style PR numbers climbing past #4000 (`badlogic/kitty-image-ids` merged 2026-05-07). The last Mario Zechner commits here are from 2026-05-07/08, including `551385e40` "chore: migrate packages to earendil works scope" (2026-05-07).
 
-The first commit, on 2025-08-09, is `a74c5da11 "Initial monorepo setup with npm workspaces and dual TypeScript configuration"`. It laid down 63 files: npm workspaces, a Biome config, and the seeds of `packages/agent`, `packages/tui`, and `packages/coding-agent`. Five of that commit's TypeScript files survive to this day essentially in place, including `packages/agent/src/agent.ts` and `packages/tui/src/autocomplete.ts`.
+### Era 2: PrimeIntellect prime-agent fork (May to Aug 2026)
 
-The early months were slow. Monthly commits ran at 53-129 through October 2025 while `packages/ai` appeared on 2025-08-17 ("unified AI package with OpenAI, Anthropic, and Gemini support") and `docs/` on 2025-10-12.
+From 2026-05-08 the history is the PrimeIntellect prime-agent lineage: `prime-agent-runtime/` (a Python RLM runtime) was added that day (`8bfef71c4` "add rlm recursion bridge (#16)"), the installer release flow went to R2 (2026-05-18, `6a69a5612`), and the last upstream-merge-style commits are the RLM bootstrap PRs #57-#59 merged 2026-05-21. PR numbers in this stretch run in the low hundreds (#145-#160 in June), which is a fresh numbering sequence relative to pi-mono; the why is not recorded in commits, so treat it as inherited upstream metadata. Release tags v0.0.1 through v0.7.1 and a `beta` tag (2026-08-07) all sit in this branch's ancestry. The `beta` tag points at `a18809e00` "add privacy-safe agent analytics (#521)", which is also the exact merge base with `upstream/main` (the PrimeIntellect remote is still configured as `upstream`): from 2026-08-07 the two histories diverge. Seven orphaned demo tags (`v0.0.1-demo.1`..`7`, 2026-05-14) and `v0.0.3` (2026-05-15) are not contained in any current branch; the upstream-only tags `v0.7.2`..`v0.8.1` (up to 2026-08-25) live solely on `upstream/main`, 85 commits ahead of this fork point.
 
-## Engine growth under Prime Intellect (late 2025 - mid 2026)
+### Era 3: Fleet web product launch (Aug 10 to 20, 2026)
 
-The curve bends sharply upward from November 2025: 280 commits in November, then the two heaviest months in repo history — 872 in December 2025 and 1,224 in January 2026. This is when the coding-agent core took shape; the daemon mode, session management, and provider surface (`packages/ai` is still, per line count, the second-largest package) all date from this push.
+Qredence's work begins 2026-08-10 with `e020c504b` "feat: merge fleet-pi web frontend into prime-agent monorepo" (256 files, +45,628 lines), which dropped the standalone fleet-pi web frontend into `apps/web` on top of the inherited engine. The next day's refactor stack is recorded as ADR `0001-kill-interactivemode-localsessionhost.md` (added 2026-08-11): widen the AgentConnection seam, migrate InteractiveMode off LocalSessionHost, delete LocalSessionHost, bump the daemon protocol to v8. On 2026-08-13, `f3cd0215f` "feat(web): isolate the Qredence UI under a pnpm workspace" moved `apps/web` to `web/` (363 files) and established the app/design/protocol/server pnpm split that still defines the repo, with PRs #5 (protocol v8), #7 (docs), #10 (chat hardening) merged the same day. Qredence PR numbers start again at single digits; by 2026-08-15, releases had resumed under new tags, and `v0.1.0` was re-tagged onto a Qredence commit (`3187c03a0`, fleet-prime bin fix). The tag `v0.2.0-origin` (2026-08-19, "fix: align inherited prime-agent version (#47)") appears to be an explicit marker of the inherited baseline, though that intent is not spelled out anywhere in the log.
 
-Two naming events anchor the era:
+### Era 4: Presentation streams and the de-vendor migration (Aug 21 to 27, 2026)
 
-- **2026-05-07** — commit `3e5ad67e0 "chore: migrate pi packages to earendil works scope"` renamed the npm namespace to `@earendil-works`. Why "Earendil" appears to be deliberate: Eärendil is Tolkien's mariner who carries a Silmaril across the sky — a light-bearer motif that fits an agent product. The repository itself records only the migration date, not the reasoning.
-- **2026-05-08** — commit `8bfef71c4 "add rlm recursion bridge (#16)"` created what is now `prime-agent-runtime/`, the Python shim exposing the recursive-language-model harness (`src/rlm/`: harness, skills, MCP glue) to the agent loop.
+Two overlapping tracks. First, the presentation-streams stack: PRs #76-#79 merged 2026-08-25 (protocol contracts, session presentation persistence, activity/artifact rendering, app integration), followed by PR #48 "fleet-reasoning-plan-v1" on 2026-08-21. Second, the removal of the vendored engine. The vendoring machinery itself had a four-day life: `3f13bb13a` (2026-08-23) added the `UPSTREAM` manifest, `scripts/sync-upstream.mjs`, and `.github/workflows/upstream-sync.yml` to track the pinned upstream snapshot (v0.8.0 at that point); `b31d4d8a5` (2026-08-27) deleted all of it along with the vendored trees. On 2026-08-25 the installer learned to ship a `fleet-prime` shim without clobbering a user's `prime-agent` (`b25143551`), and on 2026-08-26 PrimeBridge was migrated to `InProcessAgentConnection` (`e5035db76`). Then `b31d4d8a5` "feat(web): Replace vendored runtime with stock Prime Agent" (2026-08-27): 1,184 files changed, +3,970 / -399,684 lines, deleting `packages/coding-agent` (892 files), `packages/ai` (142), `packages/tui` (75), `packages/agent` (16), and `prime-agent-runtime/` (12), and adding `PRIME_AGENT_RUNTIME.json` (tarball + SHA-256 pin) plus the thin `packages/fleet-prime` launcher. This is the single largest structural change in the repo's history.
 
-Then came release cadence as a way of life. The first tag, `v0.0.1-demo.1`, landed 2026-05-14, followed by six more demo tags the same day. From there releases never stopped: v0.0.x through May-June, v0.1.x in mid-June, v0.2.x into July, v0.3.x and `v0.4.0` (2026-07-31) — **55 tags in 99 days**.
+### Era 5: Artifacts, streams, and release hardening (Aug 25 to 29, 2026)
 
-### The v0.5 to v0.8 sprint (August 2026)
-
-August 2026 compressed four minor releases into eighteen days:
-
-| Tag | Date |
-|---|---|
-| v0.5.0 | 2026-08-03 |
-| v0.5.1 / v0.6.0 | 2026-08-04 |
-| v0.6.1 / v0.7.0 | 2026-08-05 |
-| v0.7.1 | 2026-08-07 |
-| v0.7.2 | 2026-08-11 |
-| v0.7.3 | 2026-08-17 |
-| v0.7.4 | 2026-08-19 |
-| v0.8.0 | 2026-08-21 |
-
-v0.8.0 (`8d7deeab5 "chore(release): prepare v0.8.0 (#1618)"`) is the exact upstream snapshot vendored into this repo today, pinned by the root `UPSTREAM` manifest.
-
-## The Fleet web product (2026-08-10 onward)
-
-On **2026-08-10**, commit `e020c504b "feat: merge fleet-pi web frontend into prime-agent monorepo"` brought Qredence's separate web frontend into the tree. Three days later, on **2026-08-13**, commit `f3cd0215f "feat(web): isolate the Qredence UI under a pnpm workspace"` performed the major rewrite that defines today's layout: the UI moved under `web/` with its own pnpm workspace (`app`, `design`, `protocol`, `server`), deliberately excluded from the root npm workspaces. Same day, `8a9fe581e` rebranded it "Fleet Prime" and added the launcher script.
-
-The boundary rules hardened over the following week:
-
-- **2026-08-15** — `e13a1882f` added the `fleet-prime` bin entry (backed by `fleet-prime.sh`) to launch the web interface; the same day the fleet product cut its first independent tags, `v0.1.0` and later `v0.2.0-origin` (2026-08-19), running alongside the upstream version line.
-- **2026-08-11** — the ADR campaign against the seam backdoor (below) ran in three PRs, ending with protocol bump to v8.
-- **2026-08-23** — CodeQL scanning was scoped to Fleet-owned code, acknowledging that `packages/` is not locally maintained.
-- **2026-08-25** — the presentation-stream arc landed: PRs #76-#79, all merged the same day, wired Prime Agent activity into the web stack end to end:
-  - `afcff74ea feat(web-protocol): add Prime Agent presentation contracts (#76)`
-  - `789d9dc2b feat(web-server): persist Prime Agent session presentation (#77)`
-  - `60071ef36 feat(web-design): render Prime Agent activity and artifacts (#78)`
-  - `342d084ec feat(web-app): integrate Prime Agent presentation streams (#79)`
-
-That is the contract-first pattern in miniature: protocol, server persistence, design-system rendering, app integration — one layer per PR.
+PR #85 ("stack 4: web artifacts & streams") ran 2026-08-25 through 2026-08-29 and merged as `3ff989464` on 2026-08-29: OpenUI artifact rendering, workspace file tree, plus a CodeQL ReDoS fix pass and two release-packing fixes (`ec6fe3b04`, `135138f5a`). `v0.4.0` was tagged on the final commit the same day. The monthly count for Aug 2026 (249 commits) is inflated by the de-vendor deletion and this stack landing on top of it.
 
 ## Longest-standing features
 
-Five TS files from the 2025-08-09 bootstrap commit still exist at their original paths, making them the oldest surviving code:
-
-- `packages/agent/src/agent.ts`
-- `packages/tui/src/autocomplete.ts`
-- `packages/tui/src/index.ts`
-
-Blame on these files shows lines dated 2025-08-09, the repo's first day. Tab-completion in the TUI has therefore been alive, in place, for the entire life of the project.
+- Day-one survivors (2025-08-09, still at HEAD): `LICENSE`, `.gitignore`, `README.md`, `package.json`, `biome.json`, `tsconfig.base.json`, and `scripts/sync-versions.js`. Git blame traces their oldest lines back to the initial commit by Mario Zechner, which means part of this repo's live code is as old as the pi-mono monorepo itself.
+- The daemon protocol connection model, the AgentConnection seam, and the RLM/IPython kernel concepts all predate the Fleet era; they were inherited through the vendored engine and now arrive via the pinned tarball.
 
 ## Deprecated and removed
 
-- **InteractiveModeLocalSessionHost** — the big one. It was a documented "legacy" backdoor handing terminal UI code raw `AgentSession`, `SessionManager`, and `ExtensionRunner` handles whenever the connection was in-process. [docs/adr/0001-kill-interactivemode-localsessionhost.md](../docs/adr/0001-kill-interactivemode-localsessionhost.md) records why it died: every feature built through it silently became daemon-incompatible, undercutting the `AgentConnection` contract from the inside. Removal ran across three PRs on 2026-08-11 (`97eb62a13` migrated InteractiveMode off the host, `5084a2319` deleted it and bumped the daemon protocol to v8 for `seedMessages`). `CONTEXT.md` now lists "local host", "host services", and "legacy bridge" as banned vocabulary.
-- **`@deprecated` markers** — 14 remain in source. In `packages/ai/src/utils/oauth/types.ts` and `index.ts`, old OAuth type/function names point to `OAuthProviderId` and `getOAuthProviders()`; in `web/design/src/components/agents/input-bar.tsx`, the standalone `onAttach`/`attachedImages` props cede to an `attachments` object. These look like ordinary API evolution rather than a removal program.
-- **fleet-pi, pre-isolation** — the web frontend lived one week inside the monorepo proper before being quarantined into its own pnpm workspace; its earlier name survives only in the merge-commit subject of 2026-08-10.
+| What | Introduced | Removed | Replaced by |
+| --- | --- | --- | --- |
+| `packages/coding-agent`, `packages/ai`, `packages/tui`, `packages/agent` (vendored engine) | with the fork lineage (tui/agent since 2025-08-09; coding-agent 2025-10-17; ai 2025-08-17) | 2026-08-27 (`b31d4d8a5`) | pinned stock `prime-agent` tarball |
+| `prime-agent-runtime/` (Python RLM runtime) | 2026-05-08 | 2026-08-27 | ships inside the upstream tarball |
+| `UPSTREAM` manifest + `scripts/sync-upstream.mjs` + `upstream-sync.yml` workflow | 2026-08-23 | manifest deleted 2026-08-27 (script and workflow still in tree, see [Fun facts](fun-facts)) | `PRIME_AGENT_RUNTIME.json` pin |
+| `apps/web` layout | 2026-08-10 | 2026-08-13 (`f3cd0215f`) | `web/` pnpm workspace |
+| InteractiveMode LocalSessionHost | inherited | 2026-08-11 (ADR 0001) | widened AgentConnection seam, protocol v8 |
+| `packages/web-design` (pre-split design package) | 2026-08-10 | 2026-08-13 | `web/design` |
+
+## Major rewrites
+
+- **De-vendor migration** (2026-08-27, `b31d4d8a5`): the only rewrite measured in six figures. 1,138 files deleted, ~396k lines of source gone in one commit; the repo went from carrying a full engine checkout to consuming a checksum-pinned tarball. The upgrade path, adapter parity tests, and "never patch upstream in-tree" rule in `AGENTS.md` are direct consequences.
+- **PrimeBridge to InProcessAgentConnection** (2026-08-26, `e5035db76`): the web server's session bridge was rewired onto the connection abstraction one day before the vendored trees disappeared, presumably to make the bridge independent of the deleted interactive-mode internals. The commit message does not say so; the timing suggests it.
+- **LocalSessionHost kill** (2026-08-11, ADR 0001): a three-commit refactor stack that widened the AgentConnection seam and bumped the daemon protocol to v8 before the web workspace was isolated.
 
 ## Growth trajectory
 
-Monthly commit velocity tells the shape of the whole story:
-
 ```mermaid
----
-config:
-  theme: neutral
----
 xychart-beta
-    title "Commits per month"
-    x-axis ["Aug25", "Sep25", "Oct25", "Nov25", "Dec25", "Jan26", "Feb26", "Mar26", "Apr26", "May26", "Jun26", "Jul26"]
-    y-axis "Commits" 0 --> 1300
-    bar [85, 53, 129, 280, 872, 1224, 377, 418, 456, 146, 184, 192]
+    title "Commits per month, origin/main (history is upstream-derived through Jul 2026)"
+    x-axis ["2025-08", "2025-10", "2025-12", "2026-02", "2026-04", "2026-06", "2026-08"]
+    y-axis "commits" 0 --> 1300
+    bar [85, 129, 872, 377, 456, 184, 249]
 ```
 
-(August 2026 stands at 226 through the 25th.) Package birthdays summarize the same arc: `packages/agent` and `packages/tui` on day one, `packages/ai` on 2025-08-17, `packages/coding-agent` on 2025-10-17, the Python bridge on 2026-05-08, and the entire `web/` workspace on 2026-08-13. The engine grew for a year before the product around it existed.
+Of the 4,665 total commits, 185 (since 2026-08-10) are Qredence Fleet commits; 625 fall in the last 90 days. What survived the de-vendor as first-party code is compact: 456 tracked source files and ~78k lines across `web/`, `packages/fleet-prime`, and `scripts/` (see [By the numbers](by-the-numbers)). The repo's center of gravity moved from inherited engine code to a thin adapter plus web product in the span of three weeks.
 
----
+## Related
 
-Related: [by-the-numbers](by-the-numbers) · [Overview](overview) · [Architecture](overview--architecture)
+- [By the numbers](by-the-numbers): the raw counts behind this timeline
+- [Fun facts](fun-facts): oddities, including the vendored-era leftovers

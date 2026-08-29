@@ -1,54 +1,90 @@
 # Packages
 
-Active contributors: Mario Zechner, kt, Armin Ronacher
+Active contributors: Mario Zechner, kt, Armin Ronacher, Zachary BENSALEM
 
-Fleet Prime Agent contains two dependency trees. The engine packages under `packages/` are a verbatim copy of upstream [PrimeIntellect-ai/prime-agent](https://github.com/PrimeIntellect-ai/prime-agent) pinned by the root `UPSTREAM` manifest (currently v0.8.0) and are never edited locally. The Qredence product lives under `web/`: a multi-project chat interface whose only door into the engine is `web/server`.
+The repository contains two separate package workspaces managed by two different package managers. The root is an npm workspace whose only member is `packages/fleet-prime`, the thin launcher package. The web product lives in `web/`, an isolated pnpm workspace with four packages: `app`, `server`, `design`, and `protocol`. Nothing in `web/` is an npm workspace member, and nothing under `packages/` is a pnpm workspace member.
 
-## The two install worlds
+## Purpose
 
-- **Root: npm workspaces.** The root `package.json` declares `workspaces: ["packages/*", ...]`. `npm install` at the repo root builds the `@earendil-works/*` engine packages and wires them together with workspace links.
-- **`web/`: pnpm workspace.** `web/package.json` (`@prime-agent/web-workspace`) manages `app`, `design`, `protocol`, and `server` with pnpm 11. Its `pnpm-workspace.yaml` pins overrides such as `"@earendil-works/pi-ai": "link:../packages/ai"` so every nested web dependency resolves engine code from the in-tree npm layout instead of the registry.
+Split the repo into a minimal, release-packable root (the launcher and its pinned runtime dependencies) and a self-contained web product (the Qredence UI). The split enforces the core architectural rule: browser code talks HTTP only, and [web/server](web-server/index.md) is the single adapter layer allowed to import the pinned `prime-agent` runtime.
 
-Never run plain `pnpm install` at the repo root or `npm install` inside `web/` — either one rewrites the wrong lockfile layout. See `AGENTS.md` for the recovery steps.
+## Directory layout
 
-## Package map
+| Path | Package manager | Contents |
+| --- | --- | --- |
+| `package.json` (root) | npm 11.10+ | `workspaces: ["packages/fleet-prime"]`; tooling devDependencies (Biome, esbuild, tsx, husky, TypeScript); release/check scripts |
+| `packages/fleet-prime/` | npm | [@qredence/fleet-prime](packages--fleet-prime): launcher bin, pinned runtime tarball dependencies, production `dist/web` bundle |
+| `web/package.json` | pnpm 11.15.1 | Workspace root `@prime-agent/web-workspace`; declares `packageManager: pnpm@11.15.1` |
+| `web/pnpm-workspace.yaml` | pnpm | Workspace member list plus all pnpm 11 policy settings |
+| `web/app/` | pnpm | `@prime-agent/web`: TanStack Start app (routes, browser chat state) |
+| `web/server/` | pnpm | `@prime-agent/web-server`: adapter layer, the only `prime-agent` importer |
+| `web/design/` | pnpm | `@prime-agent/web-design`: React component library |
+| `web/protocol/` | pnpm | `@prime-agent/web-protocol`: typed wire contract and zod schemas |
 
-| Package | Path | Role | Page |
-| --- | --- | --- | --- |
-| `@earendil-works/pi-ai` | `packages/ai` | Unified LLM streaming API, provider adapters, generated model catalog | [AI overview](packages--ai), [Providers](packages--ai--providers), [Models](packages--ai--models) |
-| `@earendil-works/pi-agent-core` | `packages/agent` | Minimal agentic loop: tool cycle, streaming, steering queues | [Agent core](packages--agent) |
-| `@earendil-works/pi-tui` | `packages/tui` | Terminal UI toolkit with differential rendering | [TUI](packages--tui) |
-| `@earendil-works/pi-coding-agent` | `packages/coding-agent` | CLI, interactive TUI app, headless daemon, tools, sessions | [Coding agent](packages--coding-agent) |
-| `prime-agent-runtime` | `prime-agent-runtime` | Python kernel-side shim (`src/rlm/`) for recursive subagents in the IPython kernel; installed into the kernel venv, not an npm package | [Architecture](overview--architecture) |
-| `@prime-agent/web` | `web/app` | TanStack Start application: routes, chat hooks, `/api/*` wrappers | [Web app](packages--web-app) |
-| `@prime-agent/web-design` | `web/design` | Qredence component library: chat shell, tool cards, OpenUI components | [Web design](packages--web-design) |
-| `@prime-agent/web-protocol` | `web/protocol` | Wire contract between browser and server (`chat-protocol.ts`) | [Protocol](packages--web-protocol) |
-| `@prime-agent/web-server` | `web/server` | Adapter that binds engine `AgentSession`s and maps events to protocol frames | [Web server](packages--web-server) |
+## The two-package-manager split
 
-## Dependency flow
+The root workspace uses npm; `web/` uses pnpm 11. Each manager owns its lockfile: `package-lock.json` at the root and `web/pnpm-lock.yaml` in the web workspace. Both lockfiles independently pin the `prime-agent` tarball, and [the runtime check](packages--fleet-prime#the-runtime-pin) verifies they agree with `PRIME_AGENT_RUNTIME.json`.
+
+Rules that follow from the split:
+
+- Install with `npm install` at the repo root, then `pnpm install` inside `web/` (or `pnpm --dir web install` from anywhere).
+- Never run `npm install` inside `web/`, and never run `pnpm install` at the repo root. Running pnpm at the root rewrites `node_modules` to a pnpm layout and drops a stray `pnpm-workspace.yaml` (with placeholder `allowBuilds` values) plus `pnpm-lock.yaml` at the root. If that happens, delete both files and re-run `npm install` at the root.
+- Invoke pnpm from outside `web/` only via `pnpm --dir web ...`, which is how every root script reaches the web workspace (`dev:web`, `build:web:release`, `check:web`, `check:rendering`, `test:web`).
+
+Why `web/` is isolated: pnpm 11 features the web product relies on are configured in `web/pnpm-workspace.yaml` rather than `.npmrc`. That file lists the four workspace members and carries the supply-chain policy: `minimumReleaseAge: 10080` (7 days, matching the root `.npmrc`), `trustPolicy: no-downgrade` (with documented exclusions for `@pierre/theme@2.0.0` and `semver@6.3.1`), `blockExoticSubdeps: false` so the signed runtime tarball's own pinned R2 subdependencies resolve, `allowBuilds` gating native/postinstall builds (`esbuild`, `zeromq`, `@openuidev/lang-core`, and the `prime-agent` tarball allowed; `koffi`, `protobufjs`, `@google/genai` blocked), `publicHoistPattern` for the Vite/TanStack/Tailwind toolchain, and `overrides` unifying `shiki` at 4.4.2 and patching `nanoid` for GHSA-2v37-7h3g-55p8. Keeping these settings inside `web/` means the root npm workspace never needs to understand them, and the web workspace never picks up root-level resolution.
+
+## Dependency direction
+
+Inside `web/`, dependencies only point downward:
+
+- `app` depends on `design`, `protocol`, and `server` (all `workspace:*`). It mounts server handler functions under its `/api` routes and renders design components.
+- `server` depends on `protocol` plus the pinned runtime tarballs (`prime-agent`, `@earendil-works/pi-agent-core`, `@earendil-works/pi-ai` at the same R2 URLs as `PRIME_AGENT_RUNTIME.json`).
+- `design` depends only on `protocol` (plus UI libraries). It never imports `server` or engine code.
+- `protocol` depends on nothing in the workspace; its only runtime dependencies are `zod`, `@asteasolutions/zod-to-openapi`, and `@openuidev/lang-core`.
+
+`packages/fleet-prime` is not imported by any web package. It pins the same three runtime tarballs as `web/server` and hosts the production build output (`dist/web`) produced from the `app` build.
 
 ```mermaid
-graph LR
-    AI["packages/ai"] --> AG["packages/agent"]
-    TUI["packages/tui"]
-    CA["packages/coding-agent"] --> AI
-    CA --> AG
-    CA --> TUI
-    WS["web/server"] -->|"link: overrides"| CA
-    WP["web/protocol"] <--> WS
-    APP["web/app"] --> WP
-    DES["web/design"] --> APP
+graph TD
+    APP["@prime-agent/web (web/app)"] --> DESIGN["@prime-agent/web-design (web/design)"]
+    APP --> PROTO["@prime-agent/web-protocol (web/protocol)"]
+    APP --> SERVER["@prime-agent/web-server (web/server)"]
+    DESIGN --> PROTO
+    SERVER --> PROTO
+    SERVER --> PRIME["prime-agent tarball (pinned runtime)"]
+    SERVER --> CORE["@earendil-works/pi-agent-core tarball"]
+    SERVER --> AIPKG["@earendil-works/pi-ai tarball"]
+    FLEET["@qredence/fleet-prime (packages/fleet-prime)"] --> PRIME
+    FLEET --> CORE
+    FLEET --> AIPKG
+    FLEET -. bundles dist/web from the app build .-> APP
 ```
 
-Browser code imports only `@prime-agent/web-protocol` types; it never imports `@earendil-works/*` directly. All engine access funnels through `web/server/src/prime-bridge.ts`.
+The forbidden direction is the reverse of the architectural rule: `app` and `design` browser code must never import `prime-agent`, and `protocol` must never import from any sibling. See [Architecture](overview--architecture) for the full layer map.
 
-## Upstream sync
+## Package pages
 
-Because the four `packages/` directories and `prime-agent-runtime/` are vendored, changes arrive through `node scripts/sync-upstream.mjs --apply <tag>`, which replaces the vendored dirs, updates `UPSTREAM`, and regenerates `packages/ai/src/models.generated.ts`. `npm run check` verifies no local drift first. When a sync touches the surface the adapter consumes (`createAgentSession`, `AgentSessionEvent`, `SessionManager`, ...), `web/server` must be updated in the same PR.
+| Page | Package | One-line purpose |
+| --- | --- | --- |
+| [Fleet launcher](packages--fleet-prime) | `@qredence/fleet-prime` | Thin launcher that pins the runtime tarballs, starts the production web host, and passes through to the upstream CLI |
+| [Web protocol](packages--web-protocol) | `@prime-agent/web-protocol` | The single typed contract between browser and server: stream events, zod schemas, error envelopes, artifact validation |
+| [Web server](web-server/index.md) | `@prime-agent/web-server` | Adapter layer that imports `prime-agent`: PrimeBridge, event mapper, HTTP handlers, daemon connection |
+| [Web app](web-app/index.md) | `@prime-agent/web` | TanStack Start app: routes, `/api` wrappers, browser chat state and hooks |
+| [Web design](web-design/index.md) | `@prime-agent/web-design` | React component library: chat shell, tool cards, workspace panels, OpenUI renderer |
 
-## Related pages
+## Key source files
 
-- [Coding agent](packages--coding-agent) — consumer of all three engine libraries
-- [Providers and models](features--providers-and-models) — user-facing provider management
-- [Web server](packages--web-server) — the web adapter
-- [Architecture](overview--architecture) — how the layers fit together
+| File | Role |
+| --- | --- |
+| `package.json` | Root npm workspace definition, tooling devDependencies, cross-workspace scripts |
+| `packages/fleet-prime/package.json` | Launcher package manifest with pinned tarball dependencies |
+| `web/package.json` | pnpm workspace root, `packageManager` pin |
+| `web/pnpm-workspace.yaml` | pnpm 11 workspace members and supply-chain policy |
+| `PRIME_AGENT_RUNTIME.json` | Runtime pin manifest cross-checked against both lockfiles |
+
+## Related
+
+- [Architecture](overview--architecture): browser, adapter, and engine layer map
+- [Fleet launcher](packages--fleet-prime): how the runtime pin is verified and released
+- [Release pipeline](deployment--release-pipeline): building and packing the launcher artifact
+- [How to contribute](how-to-contribute--patterns-and-conventions): workspace conventions in day-to-day work

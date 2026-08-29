@@ -1,123 +1,110 @@
 # Debugging
 
-Active contributors: Mario Zechner, kt, Zachary BENSALEM
+Active contributors: Mario Zechner, kt, Zachary BENSALEM, Armin Ronacher
 
-A runbook for the failures that actually occur in this repo: dev server issues, kernel provisioning, stream desync, daemon attach, and the self-inflicted pnpm-at-root corruption.
+Where logs live and how to work through the common failure modes. For test failures specifically, see [Testing](how-to-contribute--testing); for the check chain and CI, see [Development workflow](how-to-contribute--development-workflow).
 
-## Dev server logs and startup
+## Log channels
 
-- Start the web stack with `pnpm --dir web --filter @prime-agent/web dev` (or `npm run dev:web` at the root). Vite serves on port 3000; `scripts/prime-agent-web-launcher.mjs` is the production-side launcher that prints `Fleet Prime interface: http://<host>:<port>` on bind.
-- `/api/health` returns `{ ok, kernel: { ok, reason }, uptimeMs }` — hit it first for any "is the backend alive" question. It never blocks on kernel boot; it is purely informational.
-- Handlers are pure `Request -> Response` functions under `web/server/src/handlers/` wrapped by `wrap-api-handler`, so a 500 always carries a JSON error body worth reading before reaching for breakpoints.
+### `PRIME_BRIDGE_DEBUG=1` stderr traces
 
-## Kernel issues (venv provisioning)
+The only sanctioned debug channel (`AGENTS.md` keeps secrets and user content out of logs). Set it before starting the dev server (`PRIME_BRIDGE_DEBUG=1 npm run dev:web`). Trace points:
 
-The IPython kernel path:
+- `web/server/src/handlers/chat.ts` — `[chat] received session=…`, `[chat] session resolved; prompt len=…`, `[chat] wrote start; firing prompt`.
+- `web/server/src/prime-bridge.ts` — `[bridge:<id8>] conn-event <type> <truncated JSON>` for every connection event, `[bridge:<id8>] prompt model=<provider>/<model> thinkingLevel=…`, and OpenUI prompt-state transition warnings.
 
-1. `IpythonKernelProvisioner.ensure()` provisions a venv for the session's cwd. Boot-time readiness goes through `PrimeBridge.ensureKernelReady(cwd)` (`web/server/src/prime-bridge.ts`) with a 30-second timeout (`kernelTimeoutMs`).
-2. State machine per cwd: `{ ok: false, reason: "not-started" }` -> `"pending"` -> `{ ok: true }` or `{ ok: false, reason: <error message> }`. Read the current state from `/api/health`; the browser polls it every 15s via `useKernelHealth` (`web/app/src/lib/pi/use-kernel-health.ts`).
-3. Session creation does NOT block on the kernel: `POST /api/chat/new` fire-and-forgets the prewarm, and failures surface only when ipython is first invoked. A failing prewarm therefore shows up as tool-call errors later, not as a failed session create.
+### Launcher and server console output
 
-Diagnostic moves:
+- `scripts/prime-agent-web-launcher.mjs` logs `Web server error: …` on HTTP server errors and the bound URL (`Fleet Prime interface: http://127.0.0.1:<port>`) on startup.
+- `packages/fleet-prime/bin/fleet-prime.mjs` prints `Fleet Prime production bundle is not built; starting the source web server.` when falling back to the Vite dev server, and throws `Fleet Prime is not built` when neither bundle nor source checkout is usable.
 
-- Reproduce provisioning alone: `bash scripts/setup-kernel-venv.sh` runs `packages/coding-agent/src/core/kernel/bootstrap-cli.ts`.
-- Fan-out behavior (boot success rate, latency percentiles, peak RSS) across three spawn modes: `node scripts/boot-bench.mjs --mode gated|ungated|forkserver --n <count>` (requires built dist).
-- Kernel-heavy engine tests need the bootstrap too — see `test:kernel` in [Testing](how-to-contribute--testing).
+### `~/.prime/agent` state directory
 
-## SSE / stream debugging
+The pinned runtime's agent directory (default from `prime-agent`'s `piConfig.configDir`, override with `PRIME_AGENT_CODING_AGENT_DIR`):
 
-The replay machinery lives in three places worth knowing by heart:
-
-- `web/server/src/ring-buffer.ts` — per-session ring buffer (default capacity 500). Every frame gets a monotonic integer `seq`. `replaySince(lastEventId)` returns entries with `seq > lastEventId`, and sets `overflowed: true` when `lastEventId` falls behind the oldest retained entry.
-- `web/server/src/handlers/chat-events.ts` — the SSE endpoint. Reads `Last-Event-ID` header or `?lastEventId=` param, emits a `connected` frame advertising adapter capabilities, replays missed frames, sends a heartbeat comment every 15s, and on overflow emits `state.agent_settled` with message `resync-required`. First-time clients get still-pending `tool-Question` frames only (`web/server/src/sse-replay.ts` filters answered questions out of the replay).
-- `web/app/src/lib/pi/use-pi-chat.ts` — client side. One `EventSource` per visible session; persists the last seq per session in `sessionStorage` under `pi:sse:last-event-id:<sessionId>` so reloads resume without a server round-trip; on `resync-required` it refetches the full transcript via `GET /api/chat/session`.
-
-Common symptoms:
-
-| Symptom | Cause | Fix |
-| --- | --- | --- |
-| Duplicated messages after reconnect | Client applied both NDJSON turn frames and SSE replay during an active turn | Expected: the reducer dedupes by identity; check you did not bypass `chat-stream-state` |
-| Stale transcript after long disconnect | Ring buffer overflowed -> `resync-required` was missed | Verify the overflow frame arrives; force a fresh `GET /api/chat/session` |
-| Question dialog missing after reconnect | Answered questions are filtered from replay; only pending ones replay | Confirm the dialog timed out server-side (`PendingDialogRegistry`, 60s default) vs. filtered |
-| No events at all | Heartbeat absent means the connection is dead upstream of the handler | Check reverse-proxy buffering; response sets `X-Accel-Buffering: no` |
-
-During an active turn the NDJSON stream of `POST /api/chat` is authoritative and SSE frames for that turn are skipped by design.
-
-## Daemon attach debugging
-
-Engine sessions are isolated worker processes supervised by a daemon (see `packages/coding-agent/docs/daemon.md`). Interactive sessions detach when the TUI closes but keep working. CLI surface:
-
-```bash
-prime-agent agents        # list running agents
-prime-agent list
-prime-agent attach <agent>   # reattach to a resident worker's session
-prime-agent stop <agent>
-prime-agent shutdown [--force]
-```
-
-Attach protocol facts that matter when debugging: clients attach with a stable identity plus a generation-aware cursor `{ generation, sequence }`; after socket loss they reattach and receive either incremental replay or a coherent snapshot (the snapshot is the recovery baseline); duplicate or retired-generation events are rejected; concurrent opens of one transcript file return `session_already_active` with the owning session ID. The web product currently attaches in-process instead (`createAgentSessionFromServices`), so daemon wire revisions do not constrain `web/server` — but CLI-level bugs reproduce through these commands.
-
-## Profile and bench scripts
-
-| Script | Purpose |
+| Path | Content |
 | --- | --- |
-| `node scripts/profile-coding-agent-node.mjs --mode tui` / `--mode rpc` (aliases `npm run profile:tui` / `profile:rpc`) | Startup profiling against built dist; flags include `--runs`, `--warmup`, `--cpu-profile`, `--runtime node|bun|auto`, `--skip-build`, `--isolated-agent-dir`. Writes CPU profiles under `profiles-node/` / `profiles-bun/`. |
-| `node scripts/bench-daemon-startup.mjs [--runs N]` | Daemon cold-start latency: spawns `--mode daemon`, polls the unix socket until connectable, reports ms per run plus mean. |
-| `node scripts/boot-bench.mjs --mode <gated\|ungated\|forkserver> --n N` | Concurrent kernel boot benchmark; also asserts forked kernels are real (ZMQ round-trip) and namespace-isolated. |
-| `node scripts/session-context-stats.mjs [--since ISO] [--cwd path] [--json]` | Scans `~/.pi/agent/sessions` JSONL transcripts; context/token statistics, bash-tool filtering (`--git-commit-or-push` shortcut). |
-| `npx tsx scripts/tool-stats.ts [--sessions-dir d] [--output report.html]` | Per-tool call counts, result sizes, token estimates, error rates over recorded sessions. |
+| `~/.prime/agent/sessions/<encoded-cwd>/*.jsonl` | Session transcripts, one JSON entry per line. Session dir resolution lives in `web/server/src/daemon-runtime.ts` (`sessionDirectoryForCwd`: env overrides `PRIME_AGENT_SESSION_DIR` / `PRIME_AGENT_CODING_AGENT_SESSION_DIR`, then per-cwd settings, then this default). |
+| `~/.prime/agent/settings.json` | Per-cwd settings read by `SettingsManager` (`web/server/src/prime-config.ts`). |
+| `~/.prime/agent/auth.json` | Provider credentials (`AuthStorage`). |
+| `~/.prime/agent/models.json` | Model registry incl. custom providers; written by `web/server/src/custom-provider-store.ts`. |
+| `~/.prime/agent/fleet-projects.json` | Fleet project registry (`web/server/src/project-registry.ts`): opaque project IDs, canonical paths, directory browse tokens. |
+| `<sessions-dir>/session-artifacts/<session-id>/presentation.json` | Persisted session presentation (userBash, rlmChildren, refinements, artifactRuns, reasoning); written by `web/server/src/prime-agent-presentation.ts` next to the session file's parent directory. |
+| `~/.prime/agent/logs/` | Engine diagnostics: `agent.jsonl` (shared structured log for client, daemon, providers), `client-errors.log`, `agent-traces.log`, plus a per-socket daemon log. |
 
-## tmux TUI recipe
+The daemon socket is not under `~/.prime`: `defaultDaemonSocketPath()` is `$TMPDIR/prime-agent-<uid>/daemon.sock` (Windows: `\\.\pipe\prime-agent-daemon`), created mode 0600 in a 0700 directory with a `proper-lockfile` lease.
 
-Controlled-terminal testing of the interactive TUI:
+Repo-local: `tui-debug.log` is gitignored (`.gitignore` line 33), an upstream-era leftover where the engine TUI would log.
 
-```bash
-tmux new-session -d -s prime-agent-test -x 80 -y 24
-tmux send-keys -t prime-agent-test "cd /path/to/repo && npx tsx packages/coding-agent/src/cli.ts" Enter
-sleep 3 && tmux capture-pane -t prime-agent-test -p
-tmux send-keys -t prime-agent-test "your prompt" Enter
-tmux send-keys -t prime-agent-test Escape        # special keys
-tmux send-keys -t prime-agent-test C-o
-tmux kill-session -t prime-agent-test
-```
+## Failure runbook
 
-Caution: this agent often runs inside tmux itself — verify the session name before killing anything; unrelated processes may live in other sessions.
+### Kernel not ready
 
-For scripted QA flows there is also the `.factory/skills/qa` family (see [Tooling](how-to-contribute--tooling)), which routes git diffs to app-specific sub-skills and writes reports to `./qa-results/report.md`.
+Symptoms: slow first turn, IPython tool calls erroring, or `/api/chat` documented to 503 while the gate fails (`web/server/src/prime-bridge.ts` `ensureKernelReady`). The gate races `IpythonKernelProvisioner(cwd).ensure()` against a 30s timeout (`kernelTimeoutMs: 30_000` in `web/server/src/singleton.ts`), per cwd.
 
-## Browser smoke check
+Diagnose:
 
-`npm run check:browser-smoke` bundles `scripts/browser-smoke-entry.ts` with esbuild targeting the browser platform. It catches Node-only imports leaking into browser-reachable code paths. Failure output names a temp error log containing per-location esbuild diagnostics; fix the offending import, do not weaken the entry point.
+1. `GET /api/health` returns `{ ok: true, kernel: { ok, reason }, uptimeMs }` (`web/server/src/handlers/health.ts`). `reason` is `pending`, `not-started`, or the captured error message (`IPython kernel bootstrap timeout` when the 30s race loses).
+2. Requirements per `README.md`: Python 3.10 or later for the managed IPython kernel. A missing or too-old `python3` on PATH is the usual cause; the provisioner builds a kernel venv on first use.
+3. `handleChatNewPost` (`web/server/src/handlers/chat-new.ts`) starts the gate in the background per project; failures surface when IPython is actually invoked rather than blocking session creation.
 
-## Common errors and recoveries
+Fix: install/upgrade Python, delete a half-created kernel venv if present, restart the dev server so the per-cwd gate promise resets (`#kernelReadyByCwd` is in-memory on the bridge singleton).
 
-### pnpm run at the repo root corrupted the npm layout
+### Daemon socket owned by a non-pinned daemon
 
-Symptoms: root `node_modules` suddenly contains a pnpm-style tree, workspace links for `@earendil-works/*` point at registry builds instead of local packages, and two stray files exist at the root: `pnpm-workspace.yaml` (placeholder `allowBuilds` values) and `pnpm-lock.yaml`.
+Symptoms: session creation fails with `The Prime Agent daemon socket at <path> is owned by a non-pinned daemon (found <name>@<version>, expected prime-agent-daemon@<version>). Stop that daemon or configure a different daemon socket path.` (`web/server/src/daemon-runtime.ts`, `matchesPinnedDaemon` / `startDaemon`).
 
-Recovery procedure:
+The default socket is shared by every Prime Agent installation on the machine, so a `prime-agent` installed elsewhere (or a different version) can hold it. The adapter probes the socket, accepts only the exact `DAEMON_PROTOCOL_NAME@DAEMON_PROTOCOL_VERSION` the pinned runtime declares, and refuses to attach otherwise — a newer or unrelated daemon is never mistaken for the pinned one.
 
-1. Delete the stray root `pnpm-workspace.yaml` and `pnpm-lock.yaml` (never commit them).
-2. Delete the rewritten root `node_modules`.
-3. Re-run `npm install` at the repo root to restore the npm workspace layout.
-4. In `web/`, `pnpm install` again if its links now resolve oddly (`web/server` links `@earendil-works/*` via pnpm `link:` into the root tree).
-5. Confirm with `npm run check:upstream` and a quick `git status` that nothing vendored drifted.
+Fix, in order of preference:
 
-Prevention: npm belongs at the repo root, pnpm belongs behind `pnpm --dir web ...` inside `web/`. Never swap them.
+1. Stop the foreign daemon with its own CLI: `prime-agent shutdown --force` (stops every agent and background service; `--force` skips confirmation and kills unresponsive workers). If the foreign daemon belongs to another install, use that install's binary.
+2. Alternatively point one of the daemons at a different socket (`--daemon-socket <path>` on the CLI side) so the default socket is free for the pinned runtime.
+3. Then retry: `ensureFleetDaemonRunning` will spawn the pinned CLI (`<prime-agent package>/dist/bundle/cli.js --mode daemon --daemon-socket <path>`, detached) and poll the probe every 50ms for up to 30s.
 
-### Other frequent ones
+Related attach-time error: `Refusing to attach to the Prime Agent daemon at <path>: expected protocol …` means the daemon started between the spawn check and the attach; restarting the turn retries the full ensure flow.
 
-| Error | Cause | Action |
-| --- | --- | --- |
-| `Vendored engine matches upstream vX.Y.Z` fails with `drifted:` paths | Local edits (or stale build output) under `packages/` / `prime-agent-runtime/` | Revert the local change; regenerate-only files listed under `generatedPaths` (like `packages/ai/src/models.generated.ts`) are ignored by `check:upstream` |
-| Pre-commit rejects the commit | Full `npm run check` ran and something failed | Fix the reported stage; see [Tooling](how-to-contribute--tooling) for what each stage means |
-| `IPython kernel bootstrap timeout` | Cold venv provision exceeded the 30s gate | Check python availability, then rerun `scripts/setup-kernel-venv.sh`; inspect `reason` from `/api/health` |
-| `session_already_active` | Another client owns the session lease | Attach instead of opening: `prime-agent attach <agent>`, or stop the other client |
-| Web tests fail locally but pass in CI (or vice versa) | Missing system deps (Cairo/Pango/jpeg/gif/rsvg, fd, ripgrep) or un-built packages | Mirror CI: install the apt deps, run `npm run build:ci` once |
+### SSE stream emits `resync-required`
 
-## Related pages
+Symptoms: the browser session sidebar/chat appears stale after a disconnect; the SSE stream sends a `state` frame `{ name: "agent_settled", message: "resync-required" }`.
 
-- [Testing](how-to-contribute--testing) — how to run each suite
-- [Tooling](how-to-contribute--tooling) — check pipeline internals
-- [Web server](packages--web-server) — bridge, ring buffer, event mapper details
-- [Daemon](packages--coding-agent--daemon) — supervisor/worker architecture
+Cause: `GET /api/chat/events` replays from the per-session ring buffer (500 frames, `ringBufferCapacity` in `web/server/src/singleton.ts`). When a client reconnects with `Last-Event-ID` pointing before the oldest buffered frame, `bridge.replaySince` returns `overflowed: true` and `web/server/src/handlers/chat-events.ts` emits the resync signal (`web/server/src/ring-buffer.ts`).
+
+Client behavior: `web/app/src/lib/pi/use-pi-chat.ts` treats it as a cue to refetch the session transcript instead of replaying. If you see it constantly, something is producing frames faster than the 500-frame window holds; check `PRIME_BRIDGE_DEBUG=1` output for frame volume.
+
+### HMR appears to drop bridge state
+
+Symptoms: after editing a server file, sessions/dialogs seem to vanish or duplicate.
+
+Rationale: TanStack Start runs API routes in-process under Vite, and Vite SSR HMR does full module restarts. Anything module-local would be destroyed, which is why the long-lived objects are pinned on `globalThis`:
+
+- `PrimeBridge` in `web/server/src/singleton.ts` — the file's header comment documents that this keeps active `AgentSession`s, open dialog promises, and NDJSON subscriptions alive across restarts.
+- `PrimeConfig` in `web/server/src/prime-config.ts` — same pattern; the getter also detects pre-upgrade singletons missing newer methods and recreates them.
+
+If state loss happens anyway, check that new process-wide state was added the same way (a `get*()` accessor over a `globalThis` field, per [Patterns and conventions](how-to-contribute--patterns-and-conventions)) instead of as a module-level variable.
+
+### Root pnpm accident
+
+Symptoms: `npm run check` fails with lockfile or module-resolution errors after someone ran `pnpm install` at the repo root; stray `pnpm-workspace.yaml` (placeholder `allowBuilds`) and `pnpm-lock.yaml` at the root.
+
+Cleanup (`AGENTS.md`): delete those two root files, re-run `npm install` at the root to restore the npm layout, and never commit them. Then `pnpm --dir web install` to confirm the web workspace is intact. Full policy in [Development workflow](how-to-contribute--development-workflow).
+
+### Release packing failures
+
+Symptoms: `release:pack` produces a tarball that cannot boot, or the release workflow's smoke step fails.
+
+Tooling:
+
+- `node scripts/check-web-release.mjs` (without `--package`) packs `packages/fleet-prime` fresh, installs it into a temporary npm prefix, boots the bundled web runtime, and verifies the HTTP surface: `/`, `/api/health`, `/api/workspace/tree`, and one client asset. Requires a prior `npm run build:web:release`. With `--package <tgz>` it tests a given artifact — that is what `.github/workflows/release-prime-agent.yml` runs against `dist-release/qredence-fleet-prime-<version>.tgz`.
+- `node scripts/check-browser-smoke.mjs` esbuild-bundles a browser entry (`scripts/browser-smoke-entry.ts`) to catch engine imports leaking into browser bundles.
+- The recent fix history (`fix(release): pack fleet-prime with explicit relative path`, `fix(release): detect client assets recursively in web release smoke test`) shows the two recurring failure shapes: `npm pack ./packages/fleet-prime` must use the explicit relative path, and the asset scan must walk the client bundle recursively because hashed assets nest under `dist/web/client/assets/`.
+
+If the packed artifact misses files, inspect `files: ["bin", "dist"]` in `packages/fleet-prime/package.json` and confirm `packages/fleet-prime/dist/web/` was rebuilt.
+
+## See also
+
+- [Development workflow](how-to-contribute--development-workflow) — checks, CI, runtime upgrade procedure
+- [Testing](how-to-contribute--testing) — deterministic doubles for reproducing adapter bugs
+- [Daemon protocol](api--daemon-protocol) — protocol identity rules
+- [Web API](api--web-api) — endpoint reference for `/api/health`, `/api/chat/events`
+- [Patterns and conventions](how-to-contribute--patterns-and-conventions) — singleton and error-handling rules
