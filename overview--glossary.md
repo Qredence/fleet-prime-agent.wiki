@@ -1,65 +1,54 @@
 # Glossary
 
-Project-specific terms and vocabulary. Definitions trace to the files that implement them.
+Terms used across this wiki, in the team's own vocabulary.
 
-## Product and distribution
+## Product and packaging
 
-| Term | Meaning |
-| --- | --- |
-| **Fleet Prime / Fleet Prime Agent** | This product: the web workspace plus launcher built around the pinned Prime Agent runtime. Repo `Qredence/fleet-prime-agent`. |
-| **fleet-agent** | The launcher binary (`packages/fleet-prime/bin/fleet-prime.mjs`). Serves the production web bundle; `fleet-agent agent` forwards to the stock CLI. |
-| **Prime Agent** | The upstream engine (`PrimeIntellect-ai/prime-agent`). Consumed as a stock release tarball; never vendored or patched here. |
-| **Runtime pin** | `PRIME_AGENT_RUNTIME.json`: the tarball URL, version, and SHA-256 of the engine release. Verified by `scripts/check-prime-agent-runtime.mjs`. |
-| **De-vendor migration** | The Aug 2026 change (commit `b31d4d8a5`, plan `plans/015-devendor-fleet-prime-web.md`) that deleted the vendored engine packages and switched to the pinned tarball. |
-| **Source installer** | `install.sh` / `fleet-prime.sh install`: installs deps, builds the release, links the `fleet-agent` shim. Checked by `scripts/check-source-installer.mjs`. |
+- **Fleet / Fleet Prime** — this repository and product: the web workspace plus launcher around the upstream engine.
+- **Prime Agent (the engine)** — the upstream project (`PrimeIntellect-ai/prime-agent`) that provides the agent runtime: daemon, tools, providers. Fleet consumes it as a pinned dependency and adds the web tier. Engine behavior changes belong upstream.
+- **`@qredence/fleet`** — the published npm package (from `packages/fleet-prime`), named fleet, shipping the `fleet-agent` and `fleet-prime` bin entries.
+- **Launcher** — the bundled entrypoint (`fleet-agent`) that serves the web app and connects to the engine daemon.
+- **Runtime pin** — `PRIME_AGENT_RUNTIME.json`: the engine version plus checksum-verified tarball URLs (R2 mirror) the package resolves as its runtime dependency. Verified by `check:runtime` and, in releases, with full tarball download (`PRIME_RUNTIME_VERIFY_TARBALL=1`).
+- **Trusted publishing** — npm's OIDC-based publish flow. CircleCI mints an `NPM_ID_TOKEN` from its identity provider; no npm tokens are stored anywhere.
+- **Provenance** — npm attestations about package origin. Not available from CircleCI; accepted trade-off documented in `docs/guides/releasing.md`.
 
-## Connection and sessions
+## Web tier
 
-| Term | Meaning |
-| --- | --- |
-| **AgentConnection** | The single client-side seam between any front end and the session runtime (see `CONTEXT.md`). All session state, events, and commands flow through it. |
-| **DaemonAgentConnection** | Upstream connection implementation over the daemon's unix socket. Used by `web/server/src/daemon-runtime.ts`. |
-| **InProcessAgentConnection** | Upstream in-process connection used for web-server tests via `web/server/src/connection-runtime.ts`. |
-| **Daemon protocol identity** | `DAEMON_PROTOCOL_NAME@DAEMON_PROTOCOL_VERSION` exported by `prime-agent`. Fleet attaches only to a daemon whose hello message matches the pinned identity. |
-| **PrimeBridge** | The `web/server/src/prime-bridge.ts` singleton: per-session registry, event dispatch, ring buffers, dialogs, kernel gate, presentation persistence. |
-| **BridgeSession** | One live web session: its `AgentConnection`, mapper state, streaming flag, cache, and session path. |
-| **Session presentation** | `PrimeAgentSessionPresentation`: userBash history, RLM tree, refinements, goals, artifact runs, reasoning summary. Persisted as `presentation.json` beside each transcript. |
-| **Backend session command** | A slash command executed by the upstream `AgentSession` itself: `/compact`, `/refine`, `/goal`, `/autonomous` (`web/server/src/session-commands.ts`). |
-| **Project** | A Fleet-level grouping of sessions bound to a directory. Opaque `ProjectId`s persisted in `~/.prime/agent/fleet-projects.json` by `web/server/src/project-registry.ts`. |
-| **Directory token** | Time-limited (10 min) opaque token for browsing a directory when creating a project. Paths are never sent to the browser raw. |
+- **`web/app`** — TanStack Start client application (`@prime-agent/web`). All browser code lives here.
+- **`web/design`** — the design system package: components, hooks, styles.
+- **`web/server`** — the server-side handler library (`@prime-agent/web-server`); its handlers are mounted by `web/app`'s API routes, and it is the only code allowed to import `prime-agent`.
+- **`web/protocol`** — shared, Zod-typed contracts between client and server (the "chat protocol").
+- **Chat protocol** — the normalized event/message format crossing the browser/server boundary; defined in `web/protocol/src/chat-protocol.ts`.
+- **Session** — one agent conversation/workspace tracked by the engine; has a label, project, and presentation state. Not the same as a browser tab: sessions persist and are listed across page loads.
+- **Workspace** — the local project directory a session operates in; the file tree and file endpoints serve it.
+- **Project registry** — `web/server`'s record of known local projects workspaces can be launched for.
+- **SSE (server-sent events)** — the reconnectable events channel (`GET /api/chat/events`), fed from the ring buffer and replayable via `Last-Event-ID`. The active turn itself streams as NDJSON frames on `POST /api/chat`.
+- **Ring buffer** — bounded event history in `web/server` (`ring-buffer.ts`) that powers `sse-replay.ts`: reconnecting clients catch up without re-running turns.
+- **Event mapper** — `web/server/src/event-mapper.ts`: converts daemon events into chat-protocol events.
+- **Prime bridge** — `web/server/src/prime-bridge.ts`: the translation layer between HTTP requests and daemon commands.
+- **Daemon runtime** — `web/server/src/daemon-runtime.ts`: lifecycle management of engine daemon processes.
+- **Pending dialogs** — `web/server/src/pending-dialogs.ts`: queued engine confirmation dialogs awaiting a browser decision.
 
-## Wire protocol
+## UI concepts
 
-| Term | Meaning |
-| --- | --- |
-| **ChatStreamEvent** | The frame type of both transports: `start`, `delta`, `tool`, `state`, `queue`, `plan`, `compaction`, `retry`, `reasoning`, `error`, `done`, `connected` (`web/protocol/src/chat-protocol.ts`). |
-| **NDJSON turn stream** | `POST /api/chat` response: one JSON frame per line for a single turn. |
-| **SSE replay channel** | `GET /api/chat/events?sessionId=`: EventSource for out-of-turn pushes, with ring-buffer replay via `Last-Event-ID`. |
-| **Ring buffer** | Per-session in-memory buffer of the last 500 frames with monotonic `seq` numbers (`web/server/src/ring-buffer.ts`). |
-| **resync-required** | Overflow signal: the SSE channel tells the client to rehydrate from `GET /api/chat/session`. |
-| **adapterCapabilities** | Feature flags advertised in the `start` frame and the SSE `connected` frame; currently `reasoning-summary-v1`. |
-| **FleetErrorEnvelope** | Structured error with `code` (e.g. `AUTH_CREDENTIAL_EXPIRED`, `KERNEL_CRASH`), optional `provider`, `isTerminal`, and a `remediation` action the UI can offer. |
-| **PendingDialog** | A server-held `confirm`/`select`/`input`/`questions` dialog with a 60s timeout, answered via `POST /api/chat/question` (`web/server/src/pending-dialogs.ts`). |
+- **Tool card** — the streaming UI for a tool call: arguments, status, output, and artifacts as they arrive.
+- **OpenUI artifact** — generative-UI output rendered from an OpenUI schema (`web/protocol/src/openui-*`); produced by tools like `ui_render`.
+- **Managed kernel** — a managed IPython kernel (`managed_plan_presentations`/kernel endpoints) attached to sessions for Python execution with plan presentations.
+- **Managed attachments** — server-managed files attached to a turn, uploaded and referenced without baking them into prompts.
+- **Session presentation** — engine-side rendering state for a session (editor panes, terminal, etc.) mirrored into the web UI.
+- **Provider catalog** — `web/protocol/src/provider-catalog.ts`: the curated list of providers/models the UI offers, pattern-matched via `model-patterns.ts`.
+- **Custom provider store** — user-added provider entries beyond the catalog (`web/server/src/custom-provider-store.ts`).
 
-## Presentation and features
+## Quality and release
 
-| Term | Meaning |
-| --- | --- |
-| **reasoning-summary-v1** | The adapter contract's privacy capability: raw `thinking_delta` is suppressed everywhere; only controlled reasoning summaries reach the browser (`web/docs/architecture/fleet-adapter-contract-v1.md`). |
-| **RLM** | Recursive Language Model: the engine's subagent mechanism. Fleet maps child sessions into a tree (`computeRlmExecutionTree` in `web/server/src/event-mapper.ts`). |
-| **OpenUI artifact** | Model-generated HTML UI. Sanitized server-side with a strict CSP policy (`web/protocol/src/openui-artifact.ts`) and rendered sandboxed (`web/design/src/components/openui/`). |
-| **Tool card** | A rendered tool-call part (`tool-IPython`, `tool-Bash`, `tool-Edit`, `tool-Plan…`, `tool-Question`, …) in the chat transcript (`web/design/src/components/agents/tools/`). |
-| **Artifacts panel** | Right panel listing presentation artifacts and OpenUI HTML artifacts. |
-| **Session insights panel** | Right panel summarizing session activity (goals, refinements, activity). |
+- **Bundle contract** — `web/app/scripts/check-bundle-budget.mjs`: the client's eager graph must stay within a byte budget (352,192 bytes gzip baseline, 450 KB hard cap, 5% growth ratchet) and a file-count ratchet. Guards accidental eager-import regressions like the rolldown 1.2.5 re-chunking.
+- **Release smoke test** — `scripts/check-web-release.mjs`: packs the tarball, installs it into an isolated directory, boots the launcher, and probes its HTTP endpoints.
+- **Nightly sanity** — `nightly-sanity.yml`: after-hours validation run on the default branch.
+- **7-day cooldown** — dependency updates require a 7-day-old release (`minimumReleaseAge: 10080` in `pnpm-workspace.yaml`, matched by Dependabot). Security fixes younger than that may override it explicitly.
+- **Trust policy** — `trustPolicy: no-downgrade` supply-chain guard in `pnpm-workspace.yaml` with documented exclusions.
+- **R2 mirror** — Qredence's tarball host for the pinned engine runtime.
 
-## Engine concepts (upstream-owned)
+## Agents and automation
 
-| Term | Meaning |
-| --- | --- |
-| **AgentSession** | The upstream runtime session object behind a connection. |
-| **SessionView** | Read-only serializable projection of a session (cwd, header, context tree). |
-| **seedMessages** | Supported way to populate a fresh session with initial messages without a raw session handle. |
-| **afterReplace** | Typed hook for client work immediately after a session swap (`newSession`/`fork`/`switchSession`). |
-| **ExtensionUIContext** | The engine's UI callback surface (`confirm`, `select`, `input`, `notify`, …) that Fleet binds per session to produce `tool-Question` frames. |
-| **IpythonKernelProvisioner** | Upstream provisioner for the managed IPython kernel; Fleet gates session creation on its readiness. |
-| **SettingsManager / AuthStorage / ModelRegistry / DefaultResourceLoader** | Upstream config primitives Fleet wraps in `web/server/src/prime-config.ts`. |
+- **Droid** — Factory's coding agent; the one maintaining this repo day to day (release chores, dependency work, wiki generation). House workflow: feature branch → PR → human merge.
+- **QA suites** — `qa`, `qa-web-app`, `qa-cli`, `qa-tui` skills driving agent-browser and tmux/TUI automation against a running app.

@@ -1,134 +1,147 @@
-# Chat state layer
+# Client chat state
 
 Active contributors: Zachary BENSALEM
 
-The `lib/pi` hooks and reducers hold all browser-side chat state: the message transcript, streaming status, session identity, activity/plan labels, message queues, and session presentation. Transport details live in the [API client layer](packages--web-app--api-client); this page covers what happens to frames once they arrive and how turns are submitted.
+The client's chat state is deliberately split: server-cached catalog data lives in TanStack Query, the conversation lives in a dedicated hook cluster, and shell UI state (panels, models, theme) lives in its own hook. This page explains those layers and how `ChatStreamEvent` frames accumulate into the transcript the user sees.
 
 ## Purpose
 
-- Reduce `ChatStreamEvent` frames from both transports (NDJSON turn stream, SSE push channel) into one consistent `ChatMessage[]` transcript.
-- Own turn submission: lazy session creation, optimistic user messages, steer/follow-up queueing during an in-flight turn, and post-turn reconciliation against the canonical transcript.
-- Implement plan mode locally: parse plan steps from assistant text, render a `tool-PlanWrite` decision card, and route execute/refine answers back through `sendMessage` without a backend round-trip.
-- Recover from failure modes: forbidden (stale) sessions, ring-buffer resync requests, and stream interruption.
-
-## Directory layout
-
-| File | Role |
-| --- | --- |
-| `web/app/src/lib/pi/chat-stream-state.ts` | Pure reducer `applyChatStreamEvent` + `normalizeSessionMetadata`, `EMPTY_QUEUE_STATE` |
-| `web/app/src/lib/pi/chat-message-helpers.ts` | Immutable message/part operations: optimistic messages, text append, tool/payload/reasoning upserts, legacy-thinking strip |
-| `web/app/src/lib/pi/use-pi-chat.ts` | `usePiChat`: session lifecycle, SSE subscription, question answers, presentation |
-| `web/app/src/lib/pi/use-pi-chat-messaging.ts` | `usePiChatMessaging`: `sendMessage`, `enqueueDuringStream`, stream admission, `reconcileSession` |
-| `web/app/src/lib/pi/use-chat-workspace-data.ts` | `useChatWorkspaceData`: top-level glue consumed by `routes/index.tsx` |
-| `web/app/src/lib/pi/use-chat-shell-state.ts` | Model/thinking-level selection, right panel, theme, canvas width |
-| `web/app/src/lib/pi/use-chat-storage.ts` | localStorage persistence of `ChatSessionMetadata` |
-| `web/app/src/lib/pi/plan-state.ts`, `plan-parser.ts`, `plan-presentation.ts`, `use-pi-chat-plan-decisions.ts` | Plan mode state machine, todo extraction, presentation hydration |
-| `web/app/src/lib/pi/question-pending.ts`, `use-pending-question-bar.ts` | Pending `tool-Question` detection and composer bar |
-| `web/app/src/lib/pi/use-pi-chat-forbidden-session.ts` | Recovery when a stored session is rejected by the runtime |
+- Own the in-memory conversation: messages, status, activity label, queue, session presentation, and the active session metadata.
+- Drive turn transport: send, steer (Enter mid-turn), queue follow-ups (Alt+Enter), stop, reconcile with the server transcript after each turn.
+- Keep a per-session SSE side channel alive for out-of-turn pushes (pending questions, presentation snapshots, settled-state resyncs).
+- Provide the shell view model that `ChatWorkspaceShell` renders: sidebar data, composer inputs, panel contexts, dialogs.
 
 ## Key abstractions
 
-| Abstraction | Shape | Notes |
-| --- | --- | --- |
-| `ChatStreamSnapshot` | `{ adapterCapabilities?, activityLabel?, messages, planLabel?, presentation?, queue, sessionMetadata }` | The full UI-visible state the reducer operates on |
-| `ChatStreamTransition` | `{ assistantId, snapshot }` | `assistantId` tracks the in-flight assistant bubble across frames |
-| `applyChatStreamEvent` | `(transition, event) -> transition` | Pure; no I/O; fully unit-tested in `chat-stream-state.test.ts` |
-| Stream admission | `StreamAdmission` set in messaging hook | Promise per in-flight stream, resolved on its `start` frame; queued submissions await it |
-| `SessionMetadata` | `{ sessionId?, projectId? }` | Normalized (blank fields dropped) and persisted via `persistSession` |
-| Plan decision tool call | `toolCallId` prefix `plan-mode-decision` | Synthetic tool identity for the client-side approve/refine/execute card |
+- `usePiChat` (`web/app/src/lib/pi/use-pi-chat.ts`) — the conversation store: `messages`, `status`, `error`, `sessionMetadata`, `sessions`, `activityLabel`, `planLabel`, `queue`, `presentation`, plus session lifecycle actions (`startNewSession`, `resumeSession`, `switchProject`, `deleteSession`, `stop`) and `sendMessage`/`answerQuestion`.
+- `usePiChatMessaging` (`web/app/src/lib/pi/use-pi-chat-messaging.ts`) — the turn transport: optimistic user messages, lazy `ensureSession`, stream admission, steering/queueing, and post-turn reconciliation.
+- `applyChatStreamEvent` (`web/app/src/lib/pi/chat-stream-state.ts`) — pure reducer from `(transition, ChatStreamEvent)` to a new `ChatStreamTransition` (`assistantId` cursor + `ChatStreamSnapshot`).
+- `useChatShellState` (`web/app/src/lib/pi/use-chat-shell-state.ts`) — model key, thinking level, right panel, selected artifact/workspace path, command palette, theme, resource canvas width.
+- `useChatWorkspaceData` (`web/app/src/lib/pi/use-chat-workspace-data.ts`) — composes everything into the `session` / `conversation` / `composer` / `panels` / `dialogs` / `chrome` object consumed by the shell.
+- `useChatStorage` (`web/app/src/lib/pi/use-chat-storage.ts`) — persists `ChatSessionMetadata` to `localStorage` under `fleet-prime:v1:chat-session` (legacy `fleet-prime:v1:chat-sessions` also read; both cleared by `clearBrowserChatSessions` on sign-out).
+- Sidebar model — pure helpers in `web/design/src/components/product/fleet-pi/session-sidebar-model.ts` and the view model hook `useFleetSessionSidebarViewModel` in `web/design/src/components/product/fleet-pi/session-sidebar/view-model.tsx`.
 
 ## How it works
 
-### The reducer
+### State layers
 
-`applyChatStreamEvent` handles each frame type as an immutable transition:
+1. **Catalog cache** (TanStack Query): models, providers, resources, commands, settings, workspace tree, projects — see [the typed HTTP/SSE client](packages--web-app--api-client).
+2. **Conversation** (`usePiChat`): React state mirrored into refs (`messagesRef`, `sessionMetadataRef`, `queueRef`, …) with synced setters, so stream callbacks always read fresh values without re-subscribing. The messaging sub-hook receives only refs and setters.
+3. **Shell UI** (`useChatShellState`): selection and preferences; theme applies via `applyThemePreference` with a `prefers-color-scheme` listener for `system`; the right panel remembers the last non-null panel for reopen, and closing it clears the selected workspace path.
 
-- `start`: opens a placeholder assistant bubble (id from the frame), stores `adapterCapabilities`, sets `activityLabel` from diagnostics or `sessionReset`, merges `sessionId` into metadata.
-- `message`: user frames settle or replace the matching optimistic message; assistant frames go through `reconcileAssistantId`, which renames the in-flight bubble to the mapper-assigned id (e.g. `run-…-a0`) or creates it if missing.
-- `delta`: appends text to the reconciled assistant bubble.
-- `tool` / `payload`: upserts the part into the bubble by `toolCallId` / part identity, inserted before the text part.
-- `reasoning`: applied only when `adapterCapabilities.features` includes `reasoning-summary-v1` (the reasoning-summary capability from the adapter contract); raw `thinking` frames are intentionally ignored and never reach the transcript.
-- `state`, `plan`, `compaction`, `retry`: set `activityLabel` / `planLabel` (labels come from `labelForState`).
-- `queue`: replaces `{ steering, followUp }`.
-- `presentation`: accepted only when its `revision` is strictly newer.
-- `done`: strips legacy thinking parts, carries forward already-streamed `tool-FleetReasoning`/`payload` parts when the terminal message is empty, merges the terminal message (donor logic keeps renderable parts from the live bubble), resets queue and activity label, applies terminal presentation if newer, clears `assistantId`. A `done` with `sessionReset` is a reconnect marker and passes through untouched.
+`useChatWorkspaceData` wires the layers together: it derives `activeProjectId` from stored metadata (falling back to the first project), feeds `useChatShellState`, consumes `usePiChat`, and exposes grouped callbacks — project/session actions that also clear pending attachments via `pending-attachment-lifecycle.ts`, composer state (models, slash commands from `slash-commands.ts` via `use-local-slash-actions.ts`, attachment lists, workspace references from `workspace-suggestions.ts`), and the three right-panel context slices from `use-right-panel-context-value.ts`.
 
-`replaceOrAppendInFlight` matches by the terminal message id first, then by `assistantId`, and never replaces a prior turn.
+### Stream events to UI state
 
-### Turn submission
+The NDJSON turn stream is authoritative while a turn runs. `usePiChatMessaging.handleStreamEvent` feeds every frame from the POST stream into the reducer; only frames whose `streamSessionId` matches the visible session mutate state (a background session's `done` just refreshes the session list).
 
 ```mermaid
-graph TD
-    Composer["ChatPanel onSend"] -->|text + attachments| Send["sendMessage"]
-    Send -->|status busy| Enqueue["enqueueDuringStream (steer / followUp)"]
-    Send -->|idle| Optimistic["append optimistic user message"]
-    Optimistic --> Ensure["ensureSession (lazy createSession)"]
-    Ensure --> Stream["chatClient.streamMessage POST /api/chat"]
-    Stream -->|frame| Reduce["applyChatStreamEvent"]
-    Reduce --> SetState["setMessagesSynced + labels"]
-    Stream -->|terminal done| Reconcile["reconcileSession GET /api/chat/session"]
-    Reconcile -->|canonical transcript| SetState
-    Enqueue -->|queue frame| QueueState["steering / followUp badges"]
+sequenceDiagram
+    participant S as web/server (NDJSON)
+    participant M as usePiChatMessaging
+    participant R as applyChatStreamEvent
+    participant P as usePiChat state
+    participant U as FleetPiAgentChat (web/design)
+    S-->>M: start frame (assistant placeholder, capabilities)
+    M->>R: transition + event
+    R-->>M: snapshot.messages + placeholder bubble
+    M->>P: setMessagesSynced / setStatus("streaming")
+    S-->>M: delta / tool / payload / reasoning frames
+    M->>R: reconcile assistantId, append deltas, upsert parts
+    M->>P: synced setters
+    P-->>U: messages prop (grouped into turns)
+    S-->>M: done frame (final message, presentation)
+    M->>R: merge, strip legacy thinking, clear queue/label
+    M->>P: status "ready"
+    M->>S: GET /api/chat/session (reconcileSession)
+    S-->>M: canonical transcript
+    M->>P: replace streamed state (never with empty)
 ```
 
-Details worth knowing:
+Reducer rules worth knowing (`chat-stream-state.ts`):
 
-- **Refs plus synced setters.** Every piece of state mirrored into refs (`messagesRef`, `sessionMetadataRef`, `statusRef`, …) is updated through `set*Synced` callbacks that write the ref and the state together, so async continuations never read stale closures.
-- **Lazy session creation.** The first send without a session calls `createSession` through an in-flight memo (`sessionCreatePromiseRef`) so concurrent sends cannot both create sessions.
-- **Admission.** `sendMessage` registers a `StreamAdmission` for the session; queued submissions await the matching admission promise before posting, and `stop()` rejects outstanding admissions.
-- **Steer vs follow-up.** Enter during a stream steers the current turn; Alt+Enter queues a follow-up. Both go through `enqueueDuringStream`, which chains submissions on `queuedSubmissionTailRef`, posts with `streamingBehavior`, and waits for the `queue` frame. Session-command responses (`requestKind: "session-command"`) settle the optimistic user message locally without touching the main-turn reducer.
-- **Reconcile after done.** When the stream ends, `reconcileSession` refetches the session and replaces the transcript with the canonical one (hydrating plan presentations), unless the fresh snapshot is empty while the live stream already shows an answer. Status returns to `ready` only when a terminal `done` was seen or the session is no longer running.
+- `start` opens a placeholder assistant bubble and stores `adapterCapabilities`; `delta` appends text; `tool`/`payload`/`reasoning` upsert parts (reasoning renders as a `tool-FleetReasoning` part and is gated on the `reasoning-summary-v1` feature).
+- When the server assigns the real message id, `reconcileAssistantId` renames (or creates) the bubble instead of duplicating it.
+- `message` frames for the user replace the optimistic copy; assistant messages merge by id, preserving streamed parts when the incoming body is empty.
+- `presentation` frames apply only when their `revision` advances; `queue`, `plan`, `state`, `compaction`, and `retry` frames update the queue, plan label, and the activity label (via `labelForState` — "Working", "Thinking", "Executing", …).
+- Legacy raw `thinking` frames are ignored; `stripLegacyThinkingParts` removes them at merge time. A `done` frame with `sessionReset` is treated as a reconnection marker, not completion, so the in-flight bubble survives.
+- Error frames pass through the reducer untouched — `usePiChatMessaging` throws them to the send path instead, where the optimistic user message is removed and recovery (`use-pi-chat-forbidden-session.ts`) may kick in.
 
-### SSE subscription
+Message part surgery lives in `chat-message-helpers.ts`: `createOptimisticUserMessage`, `settleOptimisticUserMessage`, `removeOptimisticUserMessage`, `appendAssistantDelta`, `upsertAssistantToolPart` (tool parts insert before the text part), `upsertAssistantPayloadPart`, and `createFleetReasoningPart`.
 
-`usePiChat` opens one `EventSource` per visible `sessionId` at `GET /api/chat/events?sessionId=…&lastEventId=…`. The cursor persists in `sessionStorage` (`pi:sse:last-event-id:<id>`), so reloads resume without a server round-trip; because a new `EventSource` does not send `Last-Event-ID`, the stored cursor is also passed as a query param. Reconnect is manual with a 2s timer. While `status` is `streaming` or `submitted` the handler ignores frames (NDJSON is authoritative); otherwise it applies: `presentation` (revision-gated), `connected` (re-advertises adapter capabilities), `reasoning` (capability-gated), out-of-turn `tool-Question` (appended as a new assistant message when the `toolCallId` is unknown), `state: agent_settled` (triggers a full `loadSession` resync), and `queue` frames.
+### Sending, steering, and queueing
 
-### Plan mode
+`sendMessage` first checks the status and the stream-admission set: if a turn is in flight, the message goes through `enqueueDuringStream` — an optimistic user message plus a serialized POST with `streamingBehavior: "steer"` (Enter) or `"followUp"` (Alt+Enter). Submissions chain through `queuedSubmissionTailRef`, and a `createStreamAdmission` promise gates each queued POST on the main stream's `start`/`queue` frames. A fresh send without a session goes through `ensureSession`, whose memoized create-promise prevents two concurrent sends from creating two sessions.
 
-Plan mode is a client-side state machine over the normal turn transport:
+After a terminal `done`, the transport always calls `reconcileSession` (`loadSession` + `refreshSessions`): the canonical transcript wins over the live stream, except that a transiently empty snapshot never replaces a non-empty streamed answer. `session-command` done frames (slash commands sent through the chat transport) settle the optimistic user message locally instead of feeding the reducer.
 
-1. A `done` frame for a `mode: "plan"` turn has its assistant text parsed by `plan-parser.ts` (`extractTodoItems`: a `Plan:` section or, when headerless, at least two numbered steps; `cleanStepText` strips markdown emphasis and leading verbs).
-2. If steps were found, `plan-state.ts` builds a `tool-PlanWrite` part with `pendingDecision: true` and a `plan-mode-decision-<assistantId>` toolCallId, and `upsertPlanPresentation` persists it via PUT so reloads can hydrate it back (`hydratePlanPresentationMessages`).
-3. `use-pi-chat-plan-decisions.ts` enhances the rendered message with an answer handler. Answering "execute" locally flips the card to executing, sends `"Execute the approved plan."` as an agent turn with `planAction: "execute"`, then clears the persisted executing flag once the run settles; "refine" (or free text) sends a plan-mode refinement turn. None of this calls `/api/chat/question`; only real `tool-Question` dialogs do.
-4. During execution, `updatePlanExecutionProgress` marks steps completed from assistant text and completes the plan when all todos are done.
+### The SSE side channel
 
-### Questions and recovery
+`usePiChat` opens one `EventSource` per visible session at `/api/chat/events?sessionId=…`, passing the stored `lastEventId` cursor (`sessionStorage` key `pi:sse:last-event-id:<sessionId>`; the browser's own `Last-Event-ID` covers native reconnects). It reconnects manually after 2 s. While a turn is `streaming`/`submitted` the NDJSON stream wins and frames are skipped; otherwise it applies:
 
-`question-pending.ts` treats a `tool-Question` part as pending until its state is `output-available`/`output-error` or its output carries an answer; `use-pending-question-bar.ts` turns the newest pending question into the composer's question bar. Forbidden-session recovery (`use-pi-chat-forbidden-session.ts`) fires when any response body contains `"Session belongs to another user"` (typically a stale session id after a daemon restart): it clears local state, creates a fresh session, and notifies.
+- `connected` — records `FleetAdapterCapabilities`.
+- `presentation` — revision-gated `PrimeAgentSessionPresentation` snapshots.
+- `reasoning` — capability-gated reasoning presentation upserts.
+- `tool` with a `tool-Question` part — appends a pending-question assistant message.
+- `state` — activity label; `agent_settled` triggers a full transcript resync via `loadSession`.
+- `queue` — steering/follow-up queue badges.
 
-### Workspace glue
+### Session lifecycle and recovery
 
-`useChatWorkspaceData` composes everything for `routes/index.tsx`: React Query data (models, providers, projects, resources, commands, settings, workspace tree), `useChatShellState` (model key with availability fallback, thinking level clamped to the selected model's levels, right panel, theme, resizable resource canvas), `usePiChat`, attachment handling (upload flow, workspace `@` references, clearing on session/project switch via `pending-attachment-lifecycle.ts`), project CRUD and selection, slash actions, input suggestions and the session label (`use-chat-view.ts`: label precedence is `presentation.sessionName`, then session title, then last user message text). `useChatStorage` persists session metadata to `localStorage` key `fleet-prime:v1:chat-session`, zod-validated with a legacy-key migration.
+On mount, `usePiChat` restores the stored session (or the newest for the stored project, or the first session) via `listSessions` + `loadSession`, hydrating durable plan presentations with `hydratePlanPresentationMessages`. `startNewSession`, `resumeSession`, `switchProject`, and `deleteSession` reset the same state slices; `stop` aborts the controller, aborts the session server-side (`abortSession`), and clears queue/label. Failures classified as forbidden ("Session belongs to another user") or unknown (404) run `runForbiddenSessionRecovery`, which resets everything and creates a fresh session in the target project.
+
+### Questions and plan decisions
+
+`answerQuestion` posts to `/api/chat/question`; when the server returns a follow-up `message`, it is sent as a new turn. For plan-decision tool calls (ids prefixed `plan-mode-decision`, detected by `isPlanDecisionToolCall` in `plan-state.ts`), `usePiChat`'s `submitQuestionAnswer` resolves the decision locally with helpers from `use-pi-chat-plan-decisions.ts`, persists the resulting `ChatPlanPresentation` via `upsertPlanPresentation`, and for `execute`/`refine` sends the corresponding plan-action turn. `use-pending-question-bar.ts` scans for the last pending `tool-Question` part (`question-pending.ts` decides "pending"), buckets multi-question answers, and submits a single `{ kind: "questions", answers }` payload once every question is answered; skip resolves immediately.
+
+## Session sidebar model
+
+The sidebar's data shape is computed by pure functions in `web/design/src/components/product/fleet-pi/session-sidebar-model.ts`:
+
+- `INITIAL_SESSION_COUNT = 5` — per-project paging threshold.
+- `displayProjectSessions` — draft sessions (`messageCount === 0`) are hidden unless active.
+- `sortSessions` / `sortProjectsByActivity` — newest first; projects order by their latest session activity, ties broken by registry order.
+- `visibleProjectSessions` — show-more paging that always keeps the active session visible.
+
+`useFleetSessionSidebarViewModel` turns `projects` + `sessions` into a `SidebarResource` tree (ids like `project:<id>`, `session:<id>`, `new-session:<id>`, `toggle:<id>`, plus an `Unassigned` group), persists expanded projects to `localStorage`, drives directory browsing (with `directoryToken`) for project creation, and builds the rename/fork/panel/delete menus and search selection. The shell passes data and action callbacks into `FleetSessionSidebar`.
+
+## Conversation turn rendering
+
+Rendering happens in the design package: `FleetPiAgentChat` (`web/design/src/components/product/fleet-pi/chat/fleet-pi-agent-chat.tsx`) groups the flat message list with `groupMessages` into `ConversationTurn`s — one optional `user` message plus the assistant messages that follow it; local-source assistant messages (slash-command echoes) start their own turn. Each turn renders through the memoized `ConversationTurnView`, so completed turns do not rerender while the active turn streams — a contract pinned by `web/app/src/lib/pi/conversation-turn-rendering.test.tsx`.
+
+Derived conversation helpers live in `web/app/src/lib/pi/use-chat-view.ts`: `getActiveSessionLabel` (presentation name → session title → last real user message → id) and `buildContextSuggestions` (suggestions keyed off the last assistant turn's tool parts — e.g. `tool-Write`/`tool-Edit` offer "Review the changes…", `tool-Bash` offers "Explain the output", structured failures offer "Fix the error").
 
 ## Integration points
 
-- Transport and validation: [API client layer](packages--web-app--api-client).
-- Frame definitions, capabilities, presentation types: [Web protocol](packages--web-protocol).
-- Server-side frame production and ring-buffer replay: [Web server](packages--web-server) and [Streaming chat](features--streaming-chat).
-- Slash command dispatch feeding `sendMessage`/local echoes: [Slash commands](features--slash-commands).
-- Panels consuming `presentation`, workspace tree, and suggestions: [Workspace browsing](features--workspace-browsing), [Session presentation](features--session-presentation).
-- Components rendered from this state: [Web design](packages--web-design).
-
-## Key source files
-
-| File | Lines | Role |
-| --- | --- | --- |
-| `web/app/src/lib/pi/chat-stream-state.ts` | 376 | Reducer for all frame types |
-| `web/app/src/lib/pi/chat-message-helpers.ts` | 153 | Immutable transcript operations |
-| `web/app/src/lib/pi/use-pi-chat.ts` | 741 | Orchestrator + SSE effect |
-| `web/app/src/lib/pi/use-pi-chat-messaging.ts` | 604 | Turn submission, admission, queueing |
-| `web/app/src/lib/pi/use-chat-workspace-data.ts` | 635 | Workspace glue |
-| `web/app/src/lib/pi/plan-state.ts` | 291 | Plan mode state machine |
-| `web/app/src/lib/pi/plan-parser.ts` | 91 | Todo extraction from assistant text |
-| `web/app/src/lib/pi/plan-presentation.ts` | 45 | Plan presentation hydration and lookup |
-| `web/app/src/lib/pi/use-pi-chat-plan-decisions.ts` | 117 | Decision card enhancement and resolution |
-| `web/app/src/lib/pi/use-chat-shell-state.ts` | 234 | Model/panel/theme shell state |
-| `web/app/src/lib/pi/use-chat-storage.ts` | 76 | Session metadata persistence |
-| `web/app/src/lib/pi/chat-stream-state.test.ts` | 473 | Reducer test suite |
+- [the typed HTTP/SSE client](packages--web-app--api-client): transport used by every layer here.
+- [streaming chat](features--streaming-chat) and [tool cards](features--tool-cards): the visible behaviors this state drives.
+- [session presentation](primitives--session-presentation) and [projects and sessions](features--projects-and-sessions): the durable server state mirrored into `presentation` and the sidebar.
+- [design system](packages--web-design): renders the state; turn grouping and sidebar view model live there.
+- [patterns](how-to-contribute--patterns-and-conventions): the ref-mirroring and synced-setter conventions used by `usePiChat`.
 
 ## Entry points for modification
 
-- New frame type or behavior change: add the branch in `applyChatStreamEvent`, mirror the protocol schema, extend `chat-stream-state.test.ts`.
-- Change submit semantics (steer/follow-up rules, optimistic messages): `use-pi-chat-messaging.ts`; admission and queue chaining logic is local to that file.
-- Change plan card UX logic: `plan-state.ts` (state machine) and `use-pi-chat-plan-decisions.ts` (message enhancement); rendering lives in [Web design](packages--web-design).
-- Change what persists across reloads: `use-chat-storage.ts` for session metadata, plan presentation PUT for plan cards, `sessionStorage` SSE cursor in `use-pi-chat.ts`.
+- New stream frame handling: extend `applyChatStreamEvent` in `web/app/src/lib/pi/chat-stream-state.ts` (keep it pure), and add tests in `chat-stream-state.test.ts`.
+- New turn-time behavior (optimistic updates, admission, reconciliation): `web/app/src/lib/pi/use-pi-chat-messaging.ts`.
+- New out-of-turn push: the SSE effect in `web/app/src/lib/pi/use-pi-chat.ts` — respect the streaming/submitted guard.
+- New composer capability: thread it through `useChatWorkspaceData`'s `composer` group; local slash commands belong in `slash-commands.ts` + `use-local-slash-actions.ts`.
+- Sidebar behavior: keep the math in `session-sidebar-model.ts` (pure) and only wire callbacks in the view model.
+
+## Key source files
+
+| File | Purpose |
+| --- | --- |
+| `web/app/src/lib/pi/use-pi-chat.ts` | Conversation state, SSE side channel, session lifecycle, Q&A |
+| `web/app/src/lib/pi/use-pi-chat-messaging.ts` | Turn transport: send, steer, queue, reconcile |
+| `web/app/src/lib/pi/chat-stream-state.ts` | Pure stream-event reducer and snapshot type |
+| `web/app/src/lib/pi/chat-message-helpers.ts` | Message/part creation and upsert helpers |
+| `web/app/src/lib/pi/use-chat-shell-state.ts` | Shell UI state and panel actions |
+| `web/app/src/lib/pi/use-chat-workspace-data.ts` | Composition into the shell view model |
+| `web/app/src/lib/pi/use-chat-storage.ts` | localStorage persistence of session metadata |
+| `web/app/src/lib/pi/use-chat-view.ts` | Session labels and context suggestions |
+| `web/app/src/lib/pi/use-pending-question-bar.ts` | Pending `tool-Question` bar with multi-question bucketing |
+| `web/app/src/lib/pi/use-pi-chat-forbidden-session.ts` | Forbidden/unknown-session recovery |
+| `web/design/src/components/product/fleet-pi/session-sidebar-model.ts` | Pure sidebar sorting/paging rules |
+| `web/design/src/components/product/fleet-pi/session-sidebar/view-model.tsx` | Sidebar tree, menus, search, directory browsing |
+| `web/design/src/components/product/fleet-pi/chat/fleet-pi-agent-chat.tsx` | Turn grouping and memoized turn rendering |
+| `web/app/src/lib/pi/conversation-turn-rendering.test.tsx` | Pins the no-rerender turn contract |

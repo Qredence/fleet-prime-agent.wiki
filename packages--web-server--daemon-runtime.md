@@ -1,208 +1,121 @@
-# Daemon runtime
+# daemon-runtime: daemon lifecycle and connections
 
-Active contributors: Zachary BENSALEM
+## Active contributors
 
-`web/server/src/daemon-runtime.ts` (415 lines) is the production connection
-layer of the [web server](packages--web-server). It makes sure the shared Prime Agent
-daemon is running, verifies its protocol identity against the pinned runtime,
-creates resident daemon sessions, and wraps them in a reconfigurable
-`AgentConnection` the [PrimeBridge](packages--web-server--prime-bridge) can treat as stable.
-It also owns session-store path resolution and session listing.
-
-Production always uses the daemon. The in-process adapter
-(`web/server/src/in-process-test-connection.ts`) exists only as an explicit
-test factory, and `web/server/src/connection-runtime.ts` provides a test shim
-that wraps a live `AgentSession` in a minimal `AgentSessionRuntime`.
+- Zachary BENSALEM
 
 ## Purpose
 
-- Probe and, when needed, spawn the pinned `prime-agent` CLI in daemon mode
-  on the default unix socket.
-- Reject daemons whose protocol identity does not match the pinned runtime.
-- Create/attach daemon-backed connections (`DaemonAgentConnection`) with
-  daemon recovery support.
-- Resolve the same session directory the CLI uses so Fleet and the CLI agree
-  on the session store.
+`web/server/src/daemon-runtime.ts` owns the lifecycle of the shared local Prime daemon process and of the per-session worker connections the web server holds. It spawns the pinned engine CLI in daemon mode when no compatible daemon owns the socket, verifies the daemon speaks exactly the protocol version this runtime was built against, attaches `AgentConnection`s to resident session workers, and exposes the session catalog operations (list, delete) the bridge and handlers need.
+
+The engine never runs in the web process. One daemon process serves all Fleet sessions; each open session maps to one resident daemon worker identified by its `activeSessionId`.
 
 ## Key abstractions
 
-| Name | File path | Description |
-| --- | --- | --- |
-| `ensureFleetDaemonRunning` | `web/server/src/daemon-runtime.ts` | Idempotent daemon startup per socket path; failed attempts are retryable |
-| `probeDaemon` / `matchesPinnedDaemon` | `web/server/src/daemon-runtime.ts` | Connect + hello check against `DAEMON_PROTOCOL_NAME@VERSION` |
-| `connectFleetDaemon` | `web/server/src/daemon-runtime.ts` | Ensures the daemon, then returns a verified `DaemonClient` |
-| `openDaemonConnection` | `web/server/src/daemon-runtime.ts` | `create` request with a `resident` lifecycle, then `DaemonAgentConnection.attach` |
-| `createReconfigurableConnection` | `web/server/src/daemon-runtime.ts` | `Proxy` over the connection that can reopen the session with a new `appendSystemPrompt` |
-| `createDaemonWebAgentConnection` | `web/server/src/daemon-runtime.ts` | The production `WebAgentConnectionFactory` consumed by the bridge |
-| `listDaemonSessions` | `web/server/src/daemon-runtime.ts` | `list` request returning `SessionSummary[]` for the configured store |
-| `sessionDirectoryForCwd` | `web/server/src/daemon-runtime.ts` | Effective session store: env override, settings `getSessionDir()`, or `<agentDir>/sessions` |
-| `runtimeHostFor` | `web/server/src/connection-runtime.ts` | Test shim wrapping an `AgentSession` in a no-op `AgentSessionRuntime` |
-| `createInProcessTestAgentConnection` | `web/server/src/in-process-test-connection.ts` | Test-only factory building an `InProcessAgentConnection` |
+- `WebAgentConnectionOptions` — `cwd`, optional `sessionPath`, optional `thinkingLevel`, and the `openUIPrompt` state (`enabled`, `mode`, `prompt`, `artifact?`).
+- `WebAgentConnection` — what the factory returns: `connection` (`AgentConnection`), the `openUIPrompt` state, optional `bindUiContext` (test adapter only), `setOpenUIPrompt` (daemon reconfiguration), `terminate` (kill the daemon worker), and `deleteSessionFile` (catalog delete without an active session).
+- `WebAgentConnectionFactory` — injectable factory type; production is `createDaemonWebAgentConnection`, tests use `createInProcessTestAgentConnection` from `web/server/src/in-process-test-connection.ts`.
+- `DaemonClient` / `DaemonAgentConnection` / `defaultDaemonSocketPath` — upstream daemon SDK types imported from `prime-agent`.
+- `DAEMON_PROTOCOL_NAME` / `DAEMON_PROTOCOL_VERSION` — the pinned protocol identity checked on every hello.
+- `ensureFleetDaemonRunning` — memoized (per socket path) spawn-or-verify.
+- `sessionDirectoryForCwd` — resolves the effective session store for a cwd.
+- `createReconfigurableConnection` — a `Proxy` over `AgentConnection` that survives worker replacement.
+- `listDaemonSessions` / `deleteDaemonSavedSession` — catalog operations over short-lived `DaemonClient` connections.
 
-## Daemon probing and spawning
+## How it works
 
-The daemon listens on `defaultDaemonSocketPath()` (a unix socket under the
-user's home). Startup is single-flight per socket: `ensureFleetDaemonRunning`
-stores the in-flight promise in `daemonStartupPromises` and removes it in
-`finally`, so concurrent callers share one attempt and a failure is retryable.
-
-`probeDaemon` opens a `DaemonClient`, waits for the hello with a 1s timeout,
-and classifies the result:
-
-- `compatible` — hello protocol name and version exactly match the pinned
-  runtime's `DAEMON_PROTOCOL_NAME` and `DAEMON_PROTOCOL_VERSION`.
-- `incompatible` — a daemon answered but with a different identity. Fleet
-  refuses to use it and never spawns over it; the error tells the user to
-  stop that daemon or pick another socket path.
-- `unreachable` — nothing listening (or hello timed out).
-
-If the initial probe is `unreachable`, `startDaemon` spawns
-`process.execPath <resolved prime-agent entry>/../bundle/cli.js --mode daemon
---daemon-socket <socket>` detached with stdio ignored, then polls the probe
-every 50ms against a 30s deadline. A non-pinned daemon claiming the socket
-during that window aborts startup with the incompatibility error.
-
-The CLI entrypoint is resolved from the installed `prime-agent` package via
-`import.meta.resolve`, so the spawned daemon always matches the pinned
-runtime tarball, never a user PATH copy.
+### Spawn, probe, and attach
 
 ```mermaid
-graph TD
-    A[createDaemonWebAgentConnection] --> B[connectFleetDaemon]
-    B --> C{probeDaemon}
-    C -->|compatible| D[verified DaemonClient]
-    C -->|unreachable| E[spawn pinned CLI --mode daemon]
-    E -->|poll every 50ms, 30s deadline| C
-    C -->|incompatible| F[refuse: non-pinned daemon]
-    D --> G[create resident session]
-    G --> H[DaemonAgentConnection.attach]
-    H --> I[reconfigurable Proxy]
-    I --> J[WebAgentConnection to PrimeBridge]
-    G -.->|recoverDaemon| B
+sequenceDiagram
+    participant Web as web/server
+    participant E as ensureFleetDaemonRunning
+    participant P as probeDaemon
+    participant D as Prime daemon
+    participant W as daemon worker
+
+    Web->>E: ensureFleetDaemonRunning(cwd)
+    E->>P: probe socket
+    P->>D: DaemonClient.connect + waitForHello (1s each)
+    alt compatible hello
+        P-->>E: compatible
+    else no daemon
+        P-->>E: unreachable
+        E->>D: spawn node bundle/cli.js --mode daemon --daemon-socket <path>
+        Note over D: detached, stdio ignored, unref
+        loop poll every 50ms until 30s deadline
+            E->>P: probe socket
+        end
+    else wrong identity
+        P-->>E: incompatible (error out)
+    end
+    Web->>D: DaemonClient request { type: "create", config, lifecycle: "resident" }
+    D->>W: start/attach resident worker
+    D-->>Web: SessionSummary (activeSessionId, sessionFile)
+    Web->>D: DaemonAgentConnection.attach(activeSessionId)
 ```
 
-## Session creation and attach
+Details that matter:
 
-`openDaemonConnection` sends a `create` request:
+- `daemonCliEntrypoint()` resolves the installed `prime-agent` package via `import.meta.resolve` and appends `bundle/cli.js` — the daemon is always the pinned runtime tarball, never a vendored copy.
+- `matchesPinnedDaemon` accepts only `hello.protocol.name === DAEMON_PROTOCOL_NAME && version === DAEMON_PROTOCOL_VERSION`. A socket owned by a newer or unrelated daemon is never mistaken for ours; the caller gets a "non-pinned daemon" error telling them to stop it or configure a different socket.
+- Startup constants: `DAEMON_STARTUP_TIMEOUT_MS` 30s, `DAEMON_PROBE_TIMEOUT_MS` 1s, `DAEMON_POLL_DELAY_MS` 50ms. Failed startup attempts are retryable — the memoized promise in `daemonStartupPromises` is removed when it settles.
+- `connectFleetDaemon` re-verifies the hello on every connection and closes the client on refusal.
+- `runtimeConfig` builds `AgentSessionRuntimeConfig`: `cwd`, `agentDir`, `sessionDir`, `telemetryDisabled: true`, optional `thinking`, and `appendSystemPrompt: [openUIPrompt.prompt]` when OpenUI is enabled.
+- `openDaemonConnection` sends the daemon request `{ type: "create", sessionPath?, config, lifecycle: "resident" }` and attaches with `DaemonAgentConnection.attach(client, activeSessionId, { closeClientOnDispose: true, recoverDaemon, sendClientEnv: false, supportsExtensionUi: true })` — `recoverDaemon` re-runs `ensureFleetDaemonRunning`, so a daemon crash is repaired on the next operation.
 
-```json
-{
-  "type": "create",
-  "sessionPath": "<optional, for resume>",
-  "config": {
-    "cwd": "...",
-    "agentDir": "...",
-    "sessionDir": "...",
-    "telemetryDisabled": true,
-    "thinking": "<optional>",
-    "appendSystemPrompt": ["<OpenUI prompt when enabled>"]
-  },
-  "lifecycle": "resident"
-}
-```
+### Project workspace binding
 
-On success it calls `DaemonAgentConnection.attach(client, activeSessionId, ...)`
-with:
+Sessions bind to workspaces through the resolved session store, not through Fleet's project registry: `sessionDirectoryForCwd(cwd)` returns, in order, `$PRIME_AGENT_SESSION_DIR` or `$PRIME_AGENT_CODING_AGENT_SESSION_DIR` (tilde-expanded, resolved against cwd), the cwd's `SettingsManager.getSessionDir()`, else `<agentDir>/sessions` where `agentDir` is `getAgentDir()` from the engine. Returning an explicit default prevents a daemon first started with a one-off `--session-dir` from making that private directory visible to Fleet. Project identity (which Fleet project a session belongs to) is layered on top by `ProjectRegistry` in `web/server/src/project-registry.ts`; `sessionDirectoryForCwd` is also the path-math the bridge uses to validate that a resumed transcript lives inside the configured store.
 
-- `closeClientOnDispose: true` — the per-connection client is owned by the
-  bridge session.
-- `recoverDaemon: () => ensureFleetDaemonRunning(cwd, socketPath)` — the
-  connection can resurrect the daemon after a crash and reattach.
-- `sendClientEnv: false` — the worker never receives the server process env.
-- `supportsExtensionUi: true` — daemon extensions may send serialized
-  `extension_ui_request` events, which the bridge routes through its dialog
-  registry.
+### Reconnection and reconfiguration
 
-`runtimeConfig` builds the worker config. The OpenUI prompt, when enabled,
-enters through `appendSystemPrompt` because the daemon protocol fixes the
-system prompt at worker creation.
+The daemon protocol pins `appendSystemPrompt` when a worker is created, but Fleet toggles the OpenUI prompt per request. `createReconfigurableConnection` wraps the attached connection in a `Proxy` that makes replacement invisible to the bridge:
 
-## Reconfigurable connection wrapper
+- `subscribe` and `onBeforeSessionInvalidate` registrations are tracked and transparently re-bound whenever the underlying connection is replaced.
+- `setOpenUIPrompt(next)` enqueues a reconfiguration on a per-connection tail (`reconfigureTail`): `waitForIdle` -> read current state -> `dispose()` -> daemon `kill` for the old `activeSessionId` -> `openDaemonConnection` again with the same persisted `sessionPath` (carrying the current thinking level) and the new prompt -> `resubscribe()` listeners.
+- `dispose()` stops reconfiguration first, then disposes the current connection.
+- `terminate()` sends the daemon `kill` for the current `activeSessionId`; `deleteSessionFile(path)` issues `{ type: "delete_saved_session", sessionPath }`.
 
-Fleet toggles the OpenUI prompt per request, but `appendSystemPrompt` is
-immutable once a daemon worker exists. `createReconfigurableConnection`
-solves this by reopening the same persisted session between turns:
+So "reconnection" has two layers: the SDK's `recoverDaemon` rebuilds the daemon client after a daemon restart, and the reconfiguration wrapper rebuilds the worker itself when the session's system prompt must change.
 
-- A `Proxy` intercepts every access. `subscribe` and
-  `onBeforeSessionInvalidate` are recorded so they can be reattached after a
-  reopen; `dispose` marks the wrapper disposed and awaits any in-flight
-  reconfiguration; everything else forwards to the current connection.
-- `setOpenUIPrompt(state)` schedules `scheduleReconfiguration`, chained per
-  session: `waitForIdle`, dispose the current connection, `kill` the daemon
-  worker, `openDaemonConnection` again with the stored `sessionPath` and the
-  new prompt, then `resubscribe` all bridge listeners.
-- `terminate()` kills the daemon worker (used before deleting a session
-  file); `deleteSessionFile(path)` sends `delete_saved_session` through a
-  fresh client, which lets session deletion work without an active attach.
+### How sessions map to daemon instances
 
-The bridge consumes the returned `WebAgentConnection`
-(`{connection, openUIPrompt, setOpenUIPrompt, terminate, deleteSessionFile}`)
-and treats `connection` as the only runtime entry point.
+| Concept | Where it lives | Identity |
+| --- | --- | --- |
+| Prime daemon | One shared OS process per user/socket | socket path from `defaultDaemonSocketPath()` |
+| Session worker | Resident child session inside the daemon | `activeSessionId` from the `create` response |
+| Fleet `BridgeSession` | `PrimeBridge` map in the web process | persisted `sessionId` + `sessionPath` |
+| Transcript | `<sessionDir>/<sessionId>.jsonl` | written only by the daemon |
 
-## Session directory resolution
+The web process only ever holds attached clients. If the web process dies, workers keep running; if a worker is killed, the bridge's next call surfaces a daemon error that `wrapApiHandler` renders as `NETWORK_DISCONNECTED`.
 
-`sessionDirectoryForCwd(cwd)` mirrors the CLI's store selection:
+### Catalog operations
 
-1. `PRIME_AGENT_SESSION_DIR` or `PRIME_AGENT_CODING_AGENT_SESSION_DIR` env
-   (tilde-expanded, resolved against the cwd).
-2. The cwd-scoped `SettingsManager.getSessionDir()` from
-   [prime-config](packages--web-server).
-3. `<agentDir>/sessions` (agentDir is `getAgentDir()`, typically
-   `~/.prime/agent`).
-
-Returning an explicit default prevents a daemon first started with a one-off
-`--session-dir` from making a private directory visible to Fleet.
-`resumeSessionByPath` in the bridge uses this to reject transcripts outside
-the configured store.
-
-`listDaemonSessions(cwd?)` opens a verified client and issues a `list`
-request with `all: true` and the resolved `sessionDir`, validating every row
-as a `SessionSummary` (`id`, `sessionId`, `cwd` strings).
-
-## Test shims
-
-Production never constructs these; they exist so bridge and mapper tests run
-without a daemon or provider calls:
-
-- `web/server/src/in-process-test-connection.ts` —
-  `createInProcessTestAgentConnection` builds a real `AgentSession` via
-  `createAgentSessionRuntime` + `createAgentSessionServices`, wraps it in
-  `InProcessAgentConnection`, and exposes `bindUiContext`
-  (`bindHeadlessExtensions`), an in-place `setOpenUIPrompt` (mutates the
-  session's `appendSystemPrompt`), and `deleteSessionFile`.
-- `web/server/src/connection-runtime.ts` — `runtimeHostFor(session)` builds a
-  minimal `AgentSessionRuntime` (`session`, no-op rebind/invalidate hooks,
-  `dispose` → `session.disposeAsync`) so tests can drive the connection seam
-  directly.
+- `listDaemonSessions(cwd?)` — connects, sends `{ type: "list", all: true, sessionDir, cwd? }`, validates every row with `isSessionSummary` (`id`, `sessionId`, `cwd` strings), and returns `SessionSummary[]`. The default cwd is `getPrimeConfig().defaultCwd`.
+- `deleteDaemonSavedSession(cwd, sessionPath)` — sends `{ type: "delete_saved_session", sessionPath }` and returns the engine result. Used both by normal session deletion and by the "listed but unresumable transcript" cleanup path in the bridge.
 
 ## Integration points
 
-- [PrimeBridge](packages--web-server--prime-bridge) injects `createDaemonWebAgentConnection` as
-  the default `connectionFactory` and `listDaemonSessions` as the default
-  `sessionLister`; both are replaceable through `PrimeBridgeOptions`.
-- [prime-config](packages--web-server) supplies `agentDir`, cwd-scoped settings, and the
-  default cwd.
-- The daemon wire protocol is upstream-owned; see
-  [daemon protocol](api--daemon-protocol) for the compatibility
-  rules and the parity-test requirement on upgrades.
+- [prime-bridge](packages--web-server--prime-bridge) — consumes the factory and catalog functions (`connectionFactory`, `sessionLister`, `sessionFileDeleter` seams) and reuses `sessionDirectoryForCwd` for transcript store containment checks.
+- [daemon protocol](api--daemon-protocol) — the wire contract (`hello` identity, `create`/`list`/`kill`/`delete_saved_session` requests) this module speaks.
+- [chat protocol](packages--web-protocol) — `OpenUIPromptMode` for the prompt state carried into worker creation.
+- `PRIME_AGENT_RUNTIME.json` — governs the pinned tarball version this module resolves at runtime; `web/server/package.json` carries the matching URLs.
 
 ## Entry points for modification
 
-- New daemon request type (beyond `create`/`list`/`kill`/
-  `delete_saved_session`): extend the call sites here, not in the bridge.
-- Socket path policy: `connectFleetDaemon` currently pins
-  `defaultDaemonSocketPath()`; any change must keep the protocol identity
-  check.
-- Startup timing: `DAEMON_STARTUP_TIMEOUT_MS` (30s),
-  `DAEMON_PROBE_TIMEOUT_MS` (1s), `DAEMON_POLL_DELAY_MS` (50ms).
+- Different socket or session store: `sessionDirectoryForCwd` and the `defaultDaemonSocketPath()` default in `connectFleetDaemon`.
+- New daemon request types: follow the `connectFleetDaemon -> client.request -> validate response -> finally client.close()` pattern used by the catalog functions.
+- Changing worker creation defaults: `runtimeConfig` (telemetry, thinking, appendSystemPrompt).
+- Protocol identity changes arrive only through a pinned runtime upgrade (`PRIME_AGENT_RUNTIME.json` + `web/server/package.json`), since the constants come from the `prime-agent` package.
+- Test adapter: `web/server/src/in-process-test-connection.ts` builds an `InProcessAgentConnection` over `createAgentSessionRuntime` with `appendSystemPromptOverride` for OpenUI — see also `web/server/src/connection-runtime.ts`.
 
 ## Key source files
 
-| File | Notes |
+| File | Purpose |
 | --- | --- |
-| `web/server/src/daemon-runtime.ts` | Probe/spawn/attach/reconfigure/listing |
-| `web/server/src/connection-runtime.ts` | `runtimeHostFor` test shim |
-| `web/server/src/in-process-test-connection.ts` | Explicit in-process test adapter |
-| `web/server/src/__tests__/daemon-runtime.test.ts` | Session-dir resolution parity suite |
-
-Back to [web server](packages--web-server).
+| `web/server/src/daemon-runtime.ts` | Spawn/probe/attach, reconfigurable connection proxy, catalog operations. |
+| `web/server/src/in-process-test-connection.ts` | Test-only in-process connection factory over a real `AgentSession`. |
+| `web/server/src/connection-runtime.ts` | `runtimeHostFor` shim for `AgentSessionRuntime`. |
+| `web/server/src/prime-config.ts` | `agentDir`, settings, and default cwd used by `sessionDirectoryForCwd` and `runtimeConfig`. |
+| `web/server/src/prime-bridge.ts` | The consumer that owns one `WebAgentConnection` per session. |

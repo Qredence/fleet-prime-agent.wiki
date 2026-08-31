@@ -1,188 +1,56 @@
 # Daemon protocol
 
-Active contributors: Zachary BENSALEM
+**Active contributors:** Zachary BENSALEM
 
-The Prime Agent engine runs as a daemon process with per-session workers,
-spoken to over a unix socket. Fleet never embeds the engine in-process in
-production; `web/server/src/daemon-runtime.ts` is the single integration
-point. Everything on this page describes the engine-side protocol that the
-pinned runtime (`PRIME_AGENT_RUNTIME.json`, currently `prime-agent` 0.8.1)
-exposes, and the compatibility rules Fleet wraps around it. The HTTP surface
-that sits above this is the [Web API](api--web-api).
+## What the daemon exposes (as Fleet uses it)
 
-## Socket and identity
+The Prime Agent runtime ships a per-user daemon: a long-lived engine process that owns sessions on a local Unix socket. Fleet consumes it exclusively through the public SDK surface of the pinned `prime-agent` package — never through private internals. The parts Fleet uses:
 
-- `defaultDaemonSocketPath()` (exported by `prime-agent`) resolves to
-  `daemon.sock` inside `$TMPDIR/prime-agent-<uid>/` on Unix (named pipe
-  `\\.\pipe\prime-agent-daemon` on Windows). The engine enforces socket mode
-  `0600` and directory mode `0700`, with a `proper-lockfile` lease so only
-  one daemon owns the path.
-- Fleet shares that default socket with the CLI: if a daemon is already
-  listening there, Fleet reuses it; otherwise it spawns one.
-- On connect, the daemon sends a hello envelope carrying
-  `protocol: { name, version }`. The pinned runtime exports
-  `DAEMON_PROTOCOL_NAME = "prime-agent.daemon"` and
-  `DAEMON_PROTOCOL_VERSION = 7`.
-- `matchesPinnedDaemon(hello)` accepts only that exact identity. A daemon
-  reporting any other name or version is treated as foreign: probes report
-  `incompatible` with a `found X@Y, expected prime-agent.daemon@7` detail,
-  `startDaemon` refuses to spawn alongside it, and `connectFleetDaemon`
-  refuses to attach. This prevents a newer or unrelated daemon from being
-  mistaken for the pinned one.
+- **Identity handshake.** `DaemonClient.connect(socketPath)` followed by `waitForHello()` returns the daemon's protocol identity. Fleet accepts a daemon only when its identity equals `DAEMON_PROTOCOL_NAME@DAEMON_PROTOCOL_VERSION` exactly — the constants imported from the pinned `prime-agent` package — so a newer or unrelated daemon that happens to own the socket is never mistaken for the pinned one (`matchesPinnedDaemon` in `web/server/src/daemon-runtime.ts`).
+- **Session worker requests.** Four request types cross the wire:
+  - `{ type: "create", sessionPath?, config, lifecycle: "resident" }` — create or reopen a worker; the response carries the session summary (`activeSessionId`, `sessionFile`).
+  - `{ type: "list", all: true, sessionDir, cwd? }` — enumerate persisted sessions in a store.
+  - `{ type: "kill", activeSessionId }` — stop a worker (used before reopening with a changed system prompt, and on terminate).
+  - `{ type: "delete_saved_session", sessionPath }` — delete a persisted transcript through the daemon catalog without an active session context.
+- **Streaming turns.** `AgentConnection.promptAndWait(text, { images, streamingBehavior, queueIfBusy })` resolves when the turn settles (steers, follow-ups, and queued session commands included); `steer`, `followUp`, `abort`, and `waitForIdle` cover interruption and admission control.
+- **Session state and transcript.** `getState`, `getMessages`, `getSessionTree`, `getSessionHeader`, `getSystemPrompt`, `getSessionStats`, `setModel`, `setThinkingLevel`, `setServiceTier`, `setSessionName`, `exportToHtml`/`exportToJsonl`, `reload`, `navigateTree`, `deleteSavedSession`.
+- **Extension UI dialogs.** The daemon forwards `extension_ui_request` connection events (`select`, `confirm`, `input`, `questions`/`ask_question`, `editor`, `notify`, `setStatus`); Fleet answers through `connection.respondToExtensionUiRequest(request.id, ...)` after surfacing a `tool-Question` card.
+- **Session events.** `session_event` (lifecycle: `agent_start`/`agent_end`, `turn_start`/`turn_end`, `compaction_start`/`compaction_end`, `auto_retry_*`, `rlm_child_update`, `bash_*`, `refine_*`, `goal_update`, `recap_update`, …), plus the connection-level `session_replaced`, `session_resynced`, `side_question_event`, `extension_ui_request`, `extension_error`, `closed`, and `connection_status`. All of these are translated to browser frames by the [event mapper](packages--web-server--event-mapper).
 
-## Lifecycle
+## Discovery, spawn, and attach
 
-`ensureFleetDaemonRunning(cwd, socketPath)` (deduplicated per socket path):
+`web/server/src/daemon-runtime.ts` implements the whole flow:
 
-1. Probe: `new DaemonClient(socketPath)` → `client.connect(1000)` →
-   `client.waitForHello(1000)`. Compatible → done. Incompatible → throw.
-   Unreachable → continue.
-2. Spawn the pinned CLI detached:
-   `node <runtime>/bundle/cli.js --mode daemon --daemon-socket <path>` with
-   `stdio: "ignore"` and `child.unref()`.
-3. Poll-probe every 50 ms until compatible, with a 30 s startup deadline
-   (`DAEMON_STARTUP_TIMEOUT_MS`). A foreign daemon claiming the socket during
-   startup aborts the wait immediately.
+1. **Socket discovery.** The default socket comes from `defaultDaemonSocketPath()` — the per-user path documented in `docs/guides/web-interface.md` as `$TMPDIR/prime-agent-<UID>/daemon.sock`. A daemon already there (started by the TUI, say) is used if and only if the probe passes.
+2. **Probe.** `probeDaemon` connects with a 1 s timeout (`DAEMON_PROBE_TIMEOUT_MS`) and checks the hello identity. Compatible → attach; incompatible → hard error telling the operator to stop the non-pinned daemon; unreachable → spawn.
+3. **Spawn.** Fleet launches `node <pinned prime-agent>/dist/bundle/cli.js --mode daemon --daemon-socket <socket>` (`daemonCliEntrypoint` resolves the CLI inside the pinned runtime), detached and unref'd, then polls the probe every 50 ms until the 30 s deadline (`DAEMON_STARTUP_TIMEOUT_MS`). Per-socket startup promises dedupe concurrent boot attempts.
+4. **Attach.** `client.request({ type: "create", ... })` opens (or reopens) the worker; `DaemonAgentConnection.attach(client, activeSessionId, { recoverDaemon, supportsExtensionUi: true, sendClientEnv: false })` binds the connection, with `recoverDaemon` re-running the boot flow if the daemon dies mid-session.
+5. **Reconfiguration.** The daemon protocol fixes `appendSystemPrompt` at worker creation, but Fleet toggles the OpenUI prompt per request. `createReconfigurableConnection` therefore wraps the connection in a proxy that, at the next safe idle boundary, disposes the current worker, kills it, reopens the same persisted session file with the new prompt, and resubscribes every listener — the bridge's subscriptions survive the swap.
+6. **Session directory.** `sessionDirectoryForCwd` resolves the effective store: `PRIME_AGENT_SESSION_DIR` or `PRIME_AGENT_CODING_AGENT_SESSION_DIR` env override, else the settings-configured session dir, else `<agent dir>/sessions` — matching the CLI so Fleet and the TUI always see the same sessions.
 
-## Session create and attach
+## What Fleet deliberately does not use
 
-`openDaemonConnection` creates a **resident** session through the daemon RPC:
+- The in-process connection adapter in production: it exists only behind the bridge's `connectionFactory` test seam (`web/server/src/in-process-test-connection.ts`, `connection-runtime.ts`).
+- No vendoring, patching, or republishing of the engine — the daemon protocol, like all engine behavior, belongs upstream.
+- TUI-only affordances: `update`, `fullscreen`, and `quit` slash commands, Gist upload for `share`, and terminal UI context (the web `ExtensionUIContext` proxy throws for unsupported methods).
 
-```ts
-const response = await client.request({
-  type: "create",
-  ...(sessionPath ? { sessionPath } : {}),
-  config: runtimeConfig(cwd, thinkingLevel, openUIPrompt),
-  lifecycle: "resident",
-});
-```
+## Upstream-change policy
 
-- `runtimeConfig(cwd, thinkingLevel, openUIPrompt)` builds the
-  `AgentSessionRuntimeConfig`: `cwd`, `agentDir`, `sessionDir`
-  (resolved by `sessionDirectoryForCwd` from
-  `PRIME_AGENT_SESSION_DIR`/`PRIME_AGENT_CODING_AGENT_SESSION_DIR`, then the
-  settings `sessionDir`, then `<agentDir>/sessions`), `telemetryDisabled:
-  true`, optional `thinking`, and `appendSystemPrompt: [openUIPrompt.prompt]`
-  when OpenUI prompting is enabled.
-- The response `data` must be a `SessionSummary` (validated by
-  `isSessionSummary`: `id`, `sessionId`, `cwd` all strings). The active
-  session is `data.activeSessionId ?? data.id`, and `data.sessionFile`
-  records the persisted JSONL transcript path used for later resume.
-- Attach options passed to `DaemonAgentConnection.attach`:
-
-```ts
-DaemonAgentConnection.attach(client, activeSessionId, {
-  closeClientOnDispose: true,
-  recoverDaemon: () => ensureFleetDaemonRunning(options.cwd, socketPath),
-  sendClientEnv: false,
-  supportsExtensionUi: true,
-});
-```
-
-`recoverDaemon` lets the connection re-ensure the daemon if it disappears
-mid-session; `sendClientEnv: false` keeps the server environment out of the
-worker; `supportsExtensionUi: true` enables extension UI context events.
-
-The daemon fixes `appendSystemPrompt` at worker creation, but Fleet toggles
-the OpenUI prompt per request. `createReconfigurableConnection` wraps the
-connection in a proxy that reopens the same persisted session between turns:
-wait for idle, dispose, `kill` the old worker, `create` again with the same
-`sessionPath` and the new prompt, then resubscribe all event listeners. This
-is why a Fleet session maps to a sequence of daemon workers over one
-persisted transcript.
-
-## Other daemon requests Fleet uses
-
-| Request | Shape | Used for |
-| --- | --- | --- |
-| `create` | `{ type, sessionPath?, config, lifecycle: "resident" }` | New session and OpenUI reconfiguration |
-| `kill` | `{ type, activeSessionId }` | Terminate a worker (before reconfigure, before deletion) |
-| `delete_saved_session` | `{ type, sessionPath }` | Remove a persisted session file without an active session context |
-| `list` | `{ type, all: true, sessionDir, cwd? }` | Session catalog: `data.sessions` is an array of `SessionSummary` rows |
-
-`SessionSummary` (engine type) carries the row data behind session listings:
-`id`/`sessionId`/`activeSessionId`, `sessionFile`, `cwd`, `lifecycle`
-(`draft`/`live`/`archived`), `activity` (`working`/`idle`), `isStreaming`,
-`isSessionActive`, `attachedClients`, `messageCount`, model and thinking
-level, plus RLM/parent fields. Fleet normalizes these rows in
-`web/server/src/session-list.ts` and derives the HTTP-level `status`
-(`running`/`idle`/`interrupted`/`failed`) in `handlers/projects.ts`.
-
-## Session deletion order
-
-`PrimeBridge.deleteSession` (`web/server/src/prime-bridge.ts`) deletes in a
-fixed order so a worker never references a deleted transcript:
-
-1. Flush/cancel pending presentation writes and dialogs.
-2. Unsubscribe from connection events and `abort()` the run.
-3. `terminate()` → daemon `kill` of the worker.
-4. `deleteSessionFile?.(sessionPath)` → daemon `delete_saved_session`
-   (falls back to `connection.deleteSavedSession` for non-daemon
-   connections).
-5. `dispose()` the connection, drop the session from the registry, ring
-   buffer, and caches.
-6. Delete managed attachments and plan-presentation sidecars, clear the
-   session's project assignment.
-
-## Adapter contract v1
-
-Fleet layers its own versioning on top of the engine protocol, specified in
-`web/docs/architecture/fleet-adapter-contract-v1.md`:
-
-- **Capability identity.** `FLEET_ADAPTER_CAPABILITIES` in
-  `web/protocol/src/chat-protocol.ts` is
-  `{ protocolVersion: 1, schemaRevision: 1, features:
-  ["reasoning-summary-v1"] }`. The shape is forward-tolerant: consumers only
-  gate on feature strings they know.
-- **Negotiation.** Capabilities are advertised in the first `start` frame of
-  `POST /api/chat` and re-advertised in the SSE `connected` frame (the
-  `start` frame is never ring-buffered, so reconnects need the SSE copy).
-  Missing or malformed capability data disables only the corresponding
-  enhancement.
-- **Runtime baseline.** Fleet tracks the stock `PrimeIntellect-ai/prime-agent`
-  tarball pinned in `PRIME_AGENT_RUNTIME.json` (currently 0.8.1; the daemon
-  protocol revision of that tarball is 7). The pin, its SHA-256, and the
-  web-server dependency must always match; `scripts/check-prime-agent-runtime.mjs`
-  enforces this.
-- **Event mapping ledger.** The contract records the upstream-to-Fleet frame
-  mapping: `agent_start`/`turn_*` → `state`, assistant `text_delta` →
-  `delta`, tool start/update/end → `tool`, `session_action_update` →
-  `queue`, compaction/retry → `compaction`/`retry`, plan state → `plan`,
-  `auth_stale` → terminal `error`, extension dialogs → `tool-Question`,
-  `agent_end` → `state.agent_settled` + `done`. Upstream `thinking_delta`
-  is suppressed under `reasoning-summary-v1`: raw detailed reasoning never
-  reaches live frames, transcripts, copy, or export; only controlled
-  `reasoning` presentations with a fixed step vocabulary are emitted.
-  Unknown runtime events are ignored by the mapper behind a compile-time
-  exhaustiveness tripwire until Fleet supplies a browser-safe presentation.
-- **Upstream ownership.** The daemon protocol, engine behavior, and
-  credentials are upstream-owned. Fleet maps them only at the server
-  boundary and never patches the runtime package (AGENTS.md: "Do not add or
-  restore vendored Prime Agent source trees", "Daemon Protocol Changes").
-  When a pinned runtime upgrade changes the protocol or schema revision:
-  review `web/docs/architecture/fleet-adapter-contract-v1.md`, update
-  `web/server`, and run the daemon-runtime and bridge parity tests in the
-  same PR.
-
-## Parity tests
-
-Adapter compatibility is regression-tested against deterministic doubles,
-never real provider APIs:
-
-| Test file | Covers |
-| --- | --- |
-| `web/server/src/__tests__/daemon-runtime.test.ts` | Socket probing, pinned-identity rejection, spawn/wait, session create request shape, attach options, kill/delete_saved_session/list flows |
-| `web/server/src/__tests__/prime-bridge.test.ts` | Bridge session lifecycle, resume/fork/delete ordering, presentation handling |
-| `web/server/src/__tests__/event-mapper.test.ts` | The event mapping ledger: frame conversion, tool categorization, reasoning suppression |
-| `web/server/src/__tests__/fleet-contract.test.ts` | Protocol schema boundaries (ids, attachment limits, tool parts) |
+The daemon protocol is upstream-owned. `docs/guides/upstream-runtime.md` is the rulebook: when a pinned runtime upgrade changes the protocol or schema revision, review the adapter contract (`web/docs/architecture/fleet-adapter-contract-v1.md`), update `web/server`, and run the daemon-runtime and bridge parity tests in the same PR. Never patch upstream code inside this repository.
 
 ## Key source files
 
 | File | Role |
 | --- | --- |
-| `web/server/src/daemon-runtime.ts` | Socket probe/spawn, identity check, session create, attach, reconfiguration proxy, list/kill/delete requests |
-| `web/server/src/prime-bridge.ts` | Session registry consuming `WebAgentConnection`; deletion ordering |
-| `web/server/src/session-list.ts` | `SessionSummary` normalization for HTTP rows |
-| `web/protocol/src/chat-protocol.ts` | `FLEET_ADAPTER_CAPABILITIES`, `ChatStreamEvent`, presentation types |
-| `web/docs/architecture/fleet-adapter-contract-v1.md` | Contract v1: versioning, mapping ledger, privacy policy |
-| `PRIME_AGENT_RUNTIME.json` | Pinned runtime tarball and SHA-256 |
+| `web/server/src/daemon-runtime.ts` | Probe/spawn/attach, session requests, reconfigurable connection, `listDaemonSessions`, `deleteDaemonSavedSession`. |
+| `web/server/src/prime-bridge.ts` | The only daemon client: session registry, event subscription, dialogs, forks, presentation persistence. |
+| `web/server/src/event-mapper.ts` | Daemon/session events → browser frames. |
+| `web/server/src/prime-config.ts` | `agentDir`, settings, auth, model registry, project registry — the config seam shared with the daemon. |
+| `docs/guides/upstream-runtime.md` | Upgrade and advisory policy for the pinned runtime. |
+
+## Where next
+
+- [Web API](api--web-api) — the browser-facing half of the same data.
+- [Web server prime-bridge](packages--web-server--prime-bridge) — the bridge internals.
+- [Web server daemon-runtime](packages--web-server--daemon-runtime) — deeper dive on the module above.
+- [Dependencies](reference--dependencies) — how the runtime pin makes this protocol version exact.

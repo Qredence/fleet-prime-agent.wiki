@@ -1,64 +1,35 @@
 # Lore
 
-The narrative history of this repo, reconstructed from git. Every date below is a commit or tag timestamp on `origin/main` (HEAD `135138f5a`, collected 2026-08-29). The repo's history is layered: most of its 4,665 commits happened before the Fleet product existed.
+The story of Fleet Prime Agent, told through verified commits. Every event below comes from git history, configuration files, or the guides.
 
-## Eras
+## The engine came first
 
-### Era 1: The pi monorepo (Aug 2025 to May 2026)
+The repository opens on Aug 9, 2025 with "Initial monorepo setup with npm workspaces and dual TypeScript configuration" — but the bulk of its 4,672 commits carry the upstream Prime Agent engine's own development history, which the repo inherits. Mario Zechner, the engine's primary author, holds 3,063 of those commits. Fleet's own surface (the `web/` packages, the launcher, the scripts) is the recent layer on top of that foundation, and it always consumes the engine rather than containing it.
 
-The first commit `a74c5da11` "Initial monorepo setup with npm workspaces and dual TypeScript configuration" landed 2025-08-09, authored by Mario Zechner. This repo began as pi-mono: an agent monorepo with `packages/agent`, `packages/tui`, and (from 2025-08-17) a unified `packages/ai` ("Create unified AI package with OpenAI, Anthropic, and Gemini support"), plus a `packages/pods` model-doc tree. The very first commits fix a CLI named `pi-agent`, and package renames in the log (`@mariozechner/pi-ai`, `@mariozechner/pi-coding-agent`, `pi-agent` to `pi-agent-core` in Nov 2025) trace the naming. `packages/coding-agent` appeared 2025-10-17 ("Agent package + coding agent WIP"). Activity ramped hard into winter (872 commits in Dec 2025, 1,224 in Jan 2026 per monthly counts on this branch), with pi-mono-style PR numbers climbing past #4000 (`badlogic/kitty-image-ids` merged 2026-05-07). The last Mario Zechner commits here are from 2026-05-07/08, including `551385e40` "chore: migrate packages to earendil works scope" (2026-05-07).
+## The vendored-runtime era ends
 
-### Era 2: PrimeIntellect prime-agent fork (May to Aug 2026)
+For a while the web app shipped a vendored copy of the runtime. That ended on Aug 27, 2026 with commit b31d4d8a5, "feat(web): Replace vendored runtime with stock Prime Agent". From then on the engine is never vendored and never republished: `PRIME_AGENT_RUNTIME.json` pins it as a checksum-verified tarball (currently prime-agent 0.8.1, SHA-256 `46c24db1...77134475`) served from Qredence's R2 mirror. A related scar from the same week: commit b25143551 (Aug 25, 2026) reworked the installer so Fleet's `fleet-prime` shim ships "without clobbering user's prime-agent" — the launcher must coexist with any engine install the user already has.
 
-From 2026-05-08 the history is the PrimeIntellect prime-agent lineage: `prime-agent-runtime/` (a Python RLM runtime) was added that day (`8bfef71c4` "add rlm recursion bridge (#16)"), the installer release flow went to R2 (2026-05-18, `6a69a5612`), and the last upstream-merge-style commits are the RLM bootstrap PRs #57-#59 merged 2026-05-21. PR numbers in this stretch run in the low hundreds (#145-#160 in June), which is a fresh numbering sequence relative to pi-mono; the why is not recorded in commits, so treat it as inherited upstream metadata. Release tags v0.0.1 through v0.7.1 and a `beta` tag (2026-08-07) all sit in this branch's ancestry. The `beta` tag points at `a18809e00` "add privacy-safe agent analytics (#521)", which is also the exact merge base with `upstream/main` (the PrimeIntellect remote is still configured as `upstream`): from 2026-08-07 the two histories diverge. Seven orphaned demo tags (`v0.0.1-demo.1`..`7`, 2026-05-14) and `v0.0.3` (2026-05-15) are not contained in any current branch; the upstream-only tags `v0.7.2`..`v0.8.1` (up to 2026-08-25) live solely on `upstream/main`, 85 commits ahead of this fork point.
+## One lockfile to rule them all
 
-### Era 3: Fleet web product launch (Aug 10 to 20, 2026)
+The repo began as an npm-workspaces monorepo with separate TypeScript configurations. On Aug 31, 2026 (01:59 CET), PR #89 — "adopt Fluid surfaces, unify on pnpm, and recover unknown sessions" — moved everything onto a single pnpm workspace with one root `pnpm-lock.yaml`: 63 files changed, 1,921 insertions, 5,072 deletions. The same PR swept away the `.github/workflows/upstream-sync.yml` workflow (83 lines gone) and trimmed `ci.yml` and `nightly-sanity.yml`. The dependency-cooldown rule migrated too: the root `.npmrc`'s `min-release-age=7` became `minimumReleaseAge: 10080` (7 days expressed in minutes) in `pnpm-workspace.yaml`, mirrored by the Dependabot cooldown.
 
-Qredence's work begins 2026-08-10 with `e020c504b` "feat: merge fleet-pi web frontend into prime-agent monorepo" (256 files, +45,628 lines), which dropped the standalone fleet-pi web frontend into `apps/web` on top of the inherited engine. The next day's refactor stack is recorded as ADR `0001-kill-interactivemode-localsessionhost.md` (added 2026-08-11): widen the AgentConnection seam, migrate InteractiveMode off LocalSessionHost, delete LocalSessionHost, bump the daemon protocol to v8. On 2026-08-13, `f3cd0215f` "feat(web): isolate the Qredence UI under a pnpm workspace" moved `apps/web` to `web/` (363 files) and established the app/design/protocol/server pnpm split that still defines the repo, with PRs #5 (protocol v8), #7 (docs), #10 (chat hardening) merged the same day. Qredence PR numbers start again at single digits; by 2026-08-15, releases had resumed under new tags, and `v0.1.0` was re-tagged onto a Qredence commit (`3187c03a0`, fleet-prime bin fix). The tag `v0.2.0-origin` (2026-08-19, "fix: align inherited prime-agent version (#47)") appears to be an explicit marker of the inherited baseline, though that intent is not spelled out anywhere in the log.
+## The package gets a name
 
-### Era 4: Presentation streams and the de-vendor migration (Aug 21 to 27, 2026)
+On Aug 31, 2026 (08:28 CET), PR #98 published the launcher to npm as `@qredence/fleet` — bins `fleet-agent` and `fleet-prime` — using GitHub Actions trusted publishing. Version 0.1.0 had to be bootstrapped manually with 2FA before the automated flow took over. The released package installs the pinned engine tarball as a dependency; Fleet never republishes Prime Agent itself.
 
-Two overlapping tracks. First, the presentation-streams stack: PRs #76-#79 merged 2026-08-25 (protocol contracts, session presentation persistence, activity/artifact rendering, app integration), followed by PR #48 "fleet-reasoning-plan-v1" on 2026-08-21. Second, the removal of the vendored engine. The vendoring machinery itself had a four-day life: `3f13bb13a` (2026-08-23) added the `UPSTREAM` manifest, `scripts/sync-upstream.mjs`, and `.github/workflows/upstream-sync.yml` to track the pinned upstream snapshot (v0.8.0 at that point); `b31d4d8a5` (2026-08-27) deleted all of it along with the vendored trees. On 2026-08-25 the installer learned to ship a `fleet-prime` shim without clobbering a user's `prime-agent` (`b25143551`), and on 2026-08-26 PrimeBridge was migrated to `InProcessAgentConnection` (`e5035db76`). Then `b31d4d8a5` "feat(web): Replace vendored runtime with stock Prime Agent" (2026-08-27): 1,184 files changed, +3,970 / -399,684 lines, deleting `packages/coding-agent` (892 files), `packages/ai` (142), `packages/tui` (75), `packages/agent` (16), and `prime-agent-runtime/` (12), and adding `PRIME_AGENT_RUNTIME.json` (tarball + SHA-256 pin) plus the thin `packages/fleet-prime` launcher. This is the single largest structural change in the repo's history.
+## The bundle-contract incident
 
-### Era 5: Artifacts, streams, and release hardening (Aug 25 to 29, 2026)
+Hours later the same day (11:08 CET), PR #99 — a routine in-range dependency refresh — tripped the web client's bundle contract. The culprit was rolldown 1.2.5 (Vite 8's bundler): its new chunking merged the app shell into one eager chunk, growing the eager graph from 42 files / 352,192 bytes gzip to 18 files / 439 KB — a 24% jump that blew through `check:bundle`. The root cause was isolated builds re-chunking the client graph. The fix was to pin rolldown 1.2.4 in the `pnpm-workspace.yaml` overrides "until upstream chunking settles". The incident is why the bundle ratchet is enforced as a hard contract in `web/app/scripts/check-bundle-budget.mjs`.
 
-PR #85 ("stack 4: web artifacts & streams") ran 2026-08-25 through 2026-08-29 and merged as `3ff989464` on 2026-08-29: OpenUI artifact rendering, workspace file tree, plus a CodeQL ReDoS fix pass and two release-packing fixes (`ec6fe3b04`, `135138f5a`). `v0.4.0` was tagged on the final commit the same day. The monthly count for Aug 2026 (249 commits) is inflated by the de-vendor deletion and this stack landing on top of it.
+## The pipeline moves to CircleCI
 
-## Longest-standing features
+PR #100 (Aug 31, 2026, 12:44 CET) moved publishing from GitHub Actions to CircleCI, deleting the 187-line `.github/workflows/release-fleet.yml` and adding the 176-line `scripts/publish-github-release.mjs`. A `v*` tag now triggers the CircleCI `release` workflow: build, checks with tarball verification, version stamp, pack, smoke test, then npm publish via CircleCI OIDC trusted publishing (`NPM_ID_TOKEN`, no stored npm tokens) plus a GitHub release with SHA256SUMS. The trade-off is documented: provenance attestations are not supported from CircleCI, so releases publish without them. v0.5.0, tagged the same day, was the first release through the new pipeline; its GitHub release was retitled "Fleet Prime v0.5.0" by hand, and PR #101 (open at the time of writing) updates `publish-github-release.mjs` to title future releases "Fleet Prime v<version>" — on `main` as of this snapshot the script still names releases with the bare tag.
 
-- Day-one survivors (2025-08-09, still at HEAD): `LICENSE`, `.gitignore`, `README.md`, `package.json`, `biome.json`, `tsconfig.base.json`, and `scripts/sync-versions.js`. Git blame traces their oldest lines back to the initial commit by Mario Zechner, which means part of this repo's live code is as old as the pi-mono monorepo itself.
-- The daemon protocol connection model, the AgentConnection seam, and the RLM/IPython kernel concepts all predate the Fleet era; they were inherited through the vendored engine and now arrive via the pinned tarball.
+## Hardening the supply chain
 
-## Deprecated and removed
+The overrides in `pnpm-workspace.yaml` read like an incident log: `cytoscape: 3.34.0` kept because 3.34.1 published without provenance (a trust downgrade); `shiki: 4.4.2` to unify highlighter types between streamdown and @pierre/diffs; `nanoid: ^3.3.18` for GHSA-2v37-7h3g-55p8; security pins for `rimraf` and `shell-quote`; and the rolldown pin from the bundle incident. The `trustPolicy: no-downgrade` rule carries documented exclusions for lockfile entries published without provenance (`@pierre/theme@2.0.0`, the npm re-published semver 5.7.2/6.3.1, `undici-types@6.21.0`). One advisory is known and unfixable from Fleet: GHSA-jmr9-qjv8-65gv (extract-zip <= 2.0.1 symlink path traversal, no patched release — the latest extract-zip release remains 2.0.1, from 2020), reachable through the pinned runtime's dependency tree and documented in `docs/guides/upstream-runtime.md` with instructions to recheck on every runtime bump. As part of the same cleanup, 50 stale local-only upstream tags were pruned on Aug 31, 2026.
 
-| What | Introduced | Removed | Replaced by |
-| --- | --- | --- | --- |
-| `packages/coding-agent`, `packages/ai`, `packages/tui`, `packages/agent` (vendored engine) | with the fork lineage (tui/agent since 2025-08-09; coding-agent 2025-10-17; ai 2025-08-17) | 2026-08-27 (`b31d4d8a5`) | pinned stock `prime-agent` tarball |
-| `prime-agent-runtime/` (Python RLM runtime) | 2026-05-08 | 2026-08-27 | ships inside the upstream tarball |
-| `UPSTREAM` manifest + `scripts/sync-upstream.mjs` + `upstream-sync.yml` workflow | 2026-08-23 | manifest deleted 2026-08-27 (script and workflow still in tree, see [Fun facts](fun-facts)) | `PRIME_AGENT_RUNTIME.json` pin |
-| `apps/web` layout | 2026-08-10 | 2026-08-13 (`f3cd0215f`) | `web/` pnpm workspace |
-| InteractiveMode LocalSessionHost | inherited | 2026-08-11 (ADR 0001) | widened AgentConnection seam, protocol v8 |
-| `packages/web-design` (pre-split design package) | 2026-08-10 | 2026-08-13 | `web/design` |
+## One morning, five pull requests
 
-## Major rewrites
-
-- **De-vendor migration** (2026-08-27, `b31d4d8a5`): the only rewrite measured in six figures. 1,138 files deleted, ~396k lines of source gone in one commit; the repo went from carrying a full engine checkout to consuming a checksum-pinned tarball. The upgrade path, adapter parity tests, and "never patch upstream in-tree" rule in `AGENTS.md` are direct consequences.
-- **PrimeBridge to InProcessAgentConnection** (2026-08-26, `e5035db76`): the web server's session bridge was rewired onto the connection abstraction one day before the vendored trees disappeared, presumably to make the bridge independent of the deleted interactive-mode internals. The commit message does not say so; the timing suggests it.
-- **LocalSessionHost kill** (2026-08-11, ADR 0001): a three-commit refactor stack that widened the AgentConnection seam and bumped the daemon protocol to v8 before the web workspace was isolated.
-
-## Growth trajectory
-
-```mermaid
-xychart-beta
-    title "Commits per month, origin/main (history is upstream-derived through Jul 2026)"
-    x-axis ["2025-08", "2025-10", "2025-12", "2026-02", "2026-04", "2026-06", "2026-08"]
-    y-axis "commits" 0 --> 1300
-    bar [85, 129, 872, 377, 456, 184, 249]
-```
-
-Of the 4,665 total commits, 185 (since 2026-08-10) are Qredence Fleet commits; 625 fall in the last 90 days. What survived the de-vendor as first-party code is compact: 456 tracked source files and ~78k lines across `web/`, `packages/fleet-prime`, and `scripts/` (see [By the numbers](by-the-numbers)). The repo's center of gravity moved from inherited engine code to a thin adapter plus web product in the span of three weeks.
-
-## Related
-
-- [By the numbers](by-the-numbers): the raw counts behind this timeline
-- [Fun facts](fun-facts): oddities, including the vendored-era leftovers
+The whole modernization compressed into a single day: PR #89 at 01:59, PR #97 at 04:09, PR #98 at 08:28, PR #99 at 11:08, and PR #100 at 12:44 — all on Aug 31, 2026. The version tags record the push too: all five `v*` tags point into the 2026 line, and v0.1.0's target commit (Aug 15, 2026) is dated after v0.2.0's (Jun 23, 2026) — consistent with tags being laid down as the release machinery was rebuilt rather than carved at each version's development time.

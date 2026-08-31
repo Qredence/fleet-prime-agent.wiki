@@ -1,110 +1,63 @@
 # How to monitor
 
-Active contributors: kt, Zachary BENSALEM, Sebastian Müller, Seth Karten
+**Active contributors:** Mario Zechner, Zachary BENSALEM
 
-Fleet Prime has **no metrics, tracing, or alerting infrastructure**. There is
-no Prometheus endpoint, no OpenTelemetry exporter, and no log aggregation.
-Observability is a handful of local signals you check by hand. This page is
-the complete list.
+Fleet is a local process, so monitoring is a mix of one HTTP endpoint, the health behaviors visible in the UI, and two CI dashboards. There is no metrics stack, no APM, no alerting — the signals below are what the code actually exposes.
 
-## Health endpoint
+## The health endpoint
 
-`GET /api/health` (`web/server/src/handlers/health.ts`) is the only
-machine-checkable signal:
+`GET /api/health` (handler: `web/server/src/handlers/health.ts`, mounted by `web/app/src/routes/api/health.ts`) returns:
 
 ```json
-{ "ok": true, "kernel": { "ok": true }, "uptimeMs": 123456 }
+{
+  "ok": true,
+  "kernel": { "ok": false, "reason": "not-started" },
+  "uptimeMs": 123456.789
+}
 ```
 
-- `ok` — process liveness; always true if the server answered.
-- `kernel` — IPython kernel readiness for the request's working directory,
-  from `PrimeBridge.kernelReadyState(cwd)`.
-- `uptimeMs` — `process.uptime()`, useful for spotting unexpected restarts.
+- `ok` is always `true` while the server is up — the endpoint answers, therefore the process lives. It is deliberately informational and never blocks on anything (the Playwright smoke notes it "doesn't hold back /api/health").
+- `kernel` is the managed IPython kernel readiness for the request's workspace, one of: `{ ok: false, reason: "not-started" }` before any session creation, `{ ok: false, reason: "pending" }` while `IpythonKernelProvisioner.ensure()` runs, `{ ok: true }` when warm, or `{ ok: false, reason: <error message> }` after a failure (e.g. the 30-second bootstrap timeout). The kernel is prewarmed fire-and-forget at session creation; failures surface on first tool use, not as a health failure.
+- `uptimeMs` lets you detect restarts (a shrinking uptime means the server rebooted — sessions survive on disk in `~/.prime/agent/sessions`, pending dialogs do not).
 
-The release smoke test (`scripts/check-web-release.mjs`) and the source
-installer smoke test both probe this endpoint, so it is the canonical "is it
-up" check.
+The UI polls it every 15 seconds via `useKernelHealth` (`web/app/src/lib/pi/use-kernel-health.ts`) and reflects failures as a kernel status with the `reason` string.
 
-### Kernel readiness gate
+## Daemon health
 
-`PrimeBridge` provisions one IPython kernel per working directory
-(`IpythonKernelProvisioner.ensure`, 30s timeout) and tracks per-cwd state in
-`#kernelStateByCwd`. `kernelReadyState` reports:
+The web server attaches to the per-user daemon socket `$TMPDIR/prime-agent-<UID>/daemon.sock` whenever that daemon answers the protocol probe; the daemon embeds the install path it was started from. The failure mode to watch for (documented with recovery steps in `docs/guides/web-interface.md`): after a workspace reinstall or layout change (such as the pnpm unification), a stale daemon keeps accepting connections but cannot spawn session workers, and every chat send fails after 30 s with `Timed out after 30000ms waiting for the Prime Agent daemon response to "create"`. Diagnosis: check attached clients with `lsof` on the socket, stop the orphaned daemon, and let the next request spawn a fresh one from the pinned runtime. Sessions persist; nothing is lost.
 
-| State | Meaning |
-| --- | --- |
-| `{ ok: false, reason: "not-started" }` | No provisioning attempted yet for this cwd |
-| `{ ok: false, reason: "pending" }` | Provisioning in flight |
-| `{ ok: true }` | Kernel ready |
-| `{ ok: false, reason: "<error>" }` | Provisioning failed; reason carries the failure (for example `"no kernel"`) |
+## CI dashboards
 
-A chat turn waits on the readiness gate, so a `failed` kernel state shows up
-as a stalled or failed turn in the UI before it shows up anywhere else.
+Two systems, same shape — watch both for a full picture.
 
-## Debug traces
+**GitHub Actions:**
 
-Setting `PRIME_BRIDGE_DEBUG=1` in the server environment turns on stderr
-trace logging in `web/server/src/handlers/chat.ts` (request lifecycle) and
-`web/server/src/prime-bridge.ts` (event dispatch and kernel gate). It is off
-by default and writes only to stderr, so it appears in the launcher's
-console output. There is no log level system beyond this flag.
+| Workflow | Cadence | What it tells you |
+| --- | --- | --- |
+| `ci.yml` — Build and check / Test (web) | every push/PR to `main` | full build + `pnpm run check` + vitest suites; the `build-check-test` job is the single green/red gate |
+| `nightly-sanity.yml` | daily at 09:00 UTC (plus manual `workflow_dispatch`) | build + check + full web test on a fresh machine — catches dependency drift that a warm cache hides |
+| `changelog-fragment.yml` | PRs (non-bot) | enforces the changelog-fragment contract |
 
-## Daemon socket health
+**CircleCI** (`.circleci/config.yml`):
 
-`web/server/src/daemon-runtime.ts` keeps the upstream daemon honest with
-`probeDaemon(socketPath)`: connect with a timeout, wait for the hello frame,
-and require `DAEMON_PROTOCOL_NAME@DAEMON_PROTOCOL_VERSION` to match the
-pinned runtime exactly. The probe returns `compatible`, `incompatible`
-(with the found vs expected versions in `detail`), or `unreachable` — an
-incompatible or unreachable daemon is replaced by spawning the pinned CLI
-with `--mode daemon`. Daemon and client logs land in
-`~/.prime/agent/logs/` (one JSON-lines log per daemon socket). See
-[Daemon protocol](api--daemon-protocol).
+| Workflow | Cadence | What it tells you |
+| --- | --- | --- |
+| `ci` — `build-check`, `test-web`, `ci-success` | pushes/PRs (tags ignored, scheduled triggers excluded) | same validation as GH Actions, with JUnit test results and artifacts stored per job |
+| `release` | `v*` tags only | the [release pipeline](deployment--release-pipeline) — this is the job whose green check means "published to npm" |
 
-## SSE liveness
+For release confidence specifically, read the CircleCI `release` job log: the "Run checks with runtime tarball verification" step proves the engine tarball hash-verified, and the "Smoke test packed artifact" step proves the exact packed tarball boots and serves.
 
-`GET /api/chat/events` (`web/server/src/handlers/chat-events.ts`) emits an
-SSE comment line `: heartbeat` every 15 seconds. These keep proxies and
-browsers from declaring the connection dead and are the only built-in
-connection-liveness signal. Missed frames are replayed from the per-session
-ring buffer (500 frames) via `Last-Event-ID`; overflow produces a
-`state: resync-required` frame telling the client to rehydrate the session.
+## Local smoke checks
 
-## Where logs and artifacts land
+- `pnpm run check` — the full local gate (runtime manifest cross-check, biome, installer checks, rendering contracts, typechecks; does not run tests).
+- `node scripts/check-web-release.mjs` — the release smoke without cutting a release: packs (or takes `--package path/to/tgz`), installs into a temp prefix, boots the launcher from an empty workspace, and verifies `GET /`, `/api/health` (`ok: true`), `/api/workspace/tree` root reporting, one client JS asset, clean `SIGTERM` shutdown, and no missing-module errors. If a packaged build is suspect, this is the reproduction.
+- `pnpm run test:web` — vitest suites for `web/app` and `web/server` (run from the package root); the web-server tests use deterministic doubles, never real providers.
+- Playwright smoke specs live in `web/app/playwright/`.
 
-| Signal | Location |
-| --- | --- |
-| Launcher/server console | stdout/stderr of the `fleet-agent` process (where `PRIME_BRIDGE_DEBUG=1` traces appear) |
-| Session transcripts | `~/.prime/agent/sessions/<sessionId>.jsonl` — the full authoritative record of every turn |
-| Session presentation sidecar | `~/.prime/agent/session-artifacts/<sessionId>/presentation.json` |
-| Daemon and client logs | `~/.prime/agent/logs/` |
-| Daemon socket | `$TMPDIR/prime-agent-<uid>/daemon.sock` |
+## Replay overflow as an observability point
 
-The `scripts/` directory also has ad-hoc analysis tools (`stats.ts`,
-`cost.ts`, `session-context-stats.mjs`) that parse the JSONL transcripts for
-usage and cost reporting; run them with `npx tsx` when you need numbers.
+Every session's events flow through a 500-frame ring buffer (`web/server/src/ring-buffer.ts`). SSE clients reconnect with `Last-Event-ID`; if the cursor is older than the oldest retained frame, the buffer returns `overflowed: true` and `web/server/src/handlers/chat-events.ts` emits a `state` frame with `name: "agent_settled"`, `message: "resync-required"`, and the client refetches the session instead of replaying. If you see `resync-required` in a session, the event rate exceeded replay capacity — it is the system's one built-in signal that event volume outran the buffer, and the recovery path proves the refetch-and-rehydrate machinery works.
 
-## Telemetry
+## Waivers as diagnostic debt
 
-The web adapter passes `telemetryDisabled: true` into the runtime session
-config (`web/server/src/daemon-runtime.ts`, and the in-process test
-connection in `web/server/src/in-process-test-connection.ts`), so the
-adapter itself never emits telemetry. There is nothing to monitor on the
-telemetry side because there is none.
-
-## Practical checks
-
-1. `curl -s http://127.0.0.1:3000/api/health` — liveness plus kernel state.
-2. Watch the launcher console; set `PRIME_BRIDGE_DEBUG=1` when a turn
-   misbehaves.
-3. Inspect `~/.prime/agent/sessions/<id>.jsonl` for the ground truth of what
-   the model did.
-4. Check `~/.prime/agent/logs/` when the daemon will not start or keeps
-   being respawned.
-
-## Related
-
-- [Deployment](deployment) — full state-location table
-- [Daemon protocol](api--daemon-protocol) — hello handshake and versioning
-- [Web API](api--web-api) — `/api/health` and `/api/chat/events`
-- [Debugging](how-to-contribute--debugging) — developer-side debugging flow
+`doctor.config.jsonc` is the ledger for accepted React Doctor / deslop findings: every waived diagnostic carries a comment stating why (dated decisions like Q6/Q7 from 2026-08-11, false-positive proofs, reserved-future-UI groups). When investigating UI code smells, read the waiver file first — a diagnostic you see firing in a local scan may already be adjudicated there. Conversely, a waiver whose justification has gone stale (for example the `package.json` `deslop/unused-dependency` waiver, explicitly scoped "until the doctor dependency graph can resolve its workspace package boundaries") is debt waiting to be retired; see [cleanup opportunities](cleanup-opportunities).

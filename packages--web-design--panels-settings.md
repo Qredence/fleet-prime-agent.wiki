@@ -1,154 +1,87 @@
 # Panels and settings
 
-Active contributors: Zachary BENSALEM
+**Active contributors:** Zachary BENSALEM
 
 ## Purpose
 
-The right side of the Fleet chat workspace hosts four panels (Resources, Workspace, Artifacts, Session insights), a launcher tab strip in the header, and the settings dialog. All of it lives in `web/design/src/components/fleet-pi/` and is driven by one registry plus three React contexts, so panels do not need prop threading from the route. This page covers that system's mechanics; panel UX is described in [session presentation](features--session-presentation).
+Every non-chat surface of the Fleet UI lives in `web/design`: the right-panel system (Resources, Workspace, Artifacts, Session insights), the launcher/tabs that drive it, and the settings dialog with its provider, model, sandbox, and resource configuration sections. This page covers those components and the context plumbing that connects them to [web app](packages--web-app) state. The data behind them (APIs, daemon commands) is covered in [web API](api--web-api) and [providers and models](features--providers-and-models).
 
-## Directory layout
-
-```
-src/components/fleet-pi/
-  layout/
-    chat-workspace-layout.tsx   header + chat column + panel grid shell
-    chat-header.tsx             logo, account menu, session controls, panel launcher slot
-    right-panel-context.tsx     RightPanelProvider + three narrowed contexts
-    right-panel-registry.tsx    RIGHT_PANEL_REGISTRY: the four panel definitions
-    right-panel-shell.tsx       renders the active panel (desktop + mobile)
-  pi/
-    right-panel-launcher.tsx    header tab strip + MobilePanel bottom sheet
-    resizable-canvas.tsx        animated, resizable desktop panel container
-    workspace-panel.tsx         file tree + file preview
-    artifacts-panel.tsx         OpenUI / technical / generative-UI artifact rows
-    artifacts-utils.ts          session OpenUI block collection, artifact scope path
-    prime-agent-artifacts.ts    artifact diff + run derivation helpers
-    resources-panel.tsx         resource groups listing
-    session-insights-panel.tsx  deriveSessionInsights + detail lists
-    settings-dialog.tsx         settings dialog shell (sidebar + pane + discard flow)
-    settings-sections.ts        SETTINGS_SECTIONS registry (9 sections)
-    settings/                   form hooks (use-model-defaults-form, use-resources-form)
-    config-panel/sections/      per-section UI (personalization, providers, models, resources, sandbox, harness)
-    config-panel/shared/        settings mappers, provider metadata/brand icons, credential fields
-    open-project-folder-dialog.tsx
-    shared.tsx                  resource grouping, workspace node helpers
-    skeleton-loaders.tsx
-```
-
-## How it works
-
-### Panel identity
-
-Panel ids are protocol-owned: `RightPanelIdSchema` in `web/protocol/src/fleet-contract.ts` is `z.enum(["resources", "workspace", "artifacts", "session-insights"])`, and `RightPanelState` is `RightPanelId | null`. The design package re-exports the union as `RightPanel` from `lib/canvas-utils.ts`, which also owns panel width persistence (`fleet-prime:v1:right-panel-width`, clamped between 320px and 50% of the viewport via `RESOURCE_CANVAS_VIEWPORT_RATIO`).
-
-### The registry
-
-`RIGHT_PANEL_REGISTRY` in `right-panel-registry.tsx` maps each panel id to a definition:
-
-| Panel | Content component | Loading/refresh |
-| --- | --- | --- |
-| `session-insights` | `SessionInsightsPanel` | never loading, no refresh |
-| `resources` | `ResourcesPanelContent` | `resourcesLoading` / `refreshResources` |
-| `workspace` | `WorkspacePanelContent` | `workspaceLoading` / `refreshWorkspace` |
-| `artifacts` | `ArtifactsPanelContent` | workspace loading / refresh (artifacts derive from the tree + session) |
-
-Each definition carries `title`, `icon`, desktop and mobile `data-testid`s, `getLoading(props)`, `getOnRefresh(props)`, and `render(props)`. All render functions receive the same flat `RightPanelContentProps` surface (roughly 40 fields: messages, presentation, artifactRuns, queue, settings data and save callbacks, workspace tree and file loader, provider/model lists, theme preference). The web app builds one object satisfying that surface and hands it to the provider.
-
-### Contexts and the shell
-
-`RightPanelProvider` splits `RightPanelContentProps` into three React contexts to avoid over-subscription:
-
-- `ChatPanelDataContext` — chat state, presentation, artifacts, queue, plus `rightPanel` and `setRightPanel` (panel selection lives here, so the launcher and shell read it without prop threading).
-- `WorkspaceTreeContext` — workspace tree, file loader, selected path.
-- `SettingsActionsContext` — settings data, save callback, provider/model operations.
-
-Narrowed hooks (`useChatPanelDataContext`, `useWorkspaceTreeContext`, `useSettingsActionsContext`) throw outside the provider; `useRightPanelContext` is a merged compatibility shim.
-
-`RightPanelShell` reads the active panel, resolves its definition via `getRightPanelDefinition`, and renders it twice: inside `ResizableCanvas` (desktop, animated slide-in, resize handle wired to `onResizeStart`) and inside `MobilePanel` (a `<dialog>` bottom sheet below the 960px breakpoint from `layout-constants.ts`). `MobilePanel` keeps itself out of the browser top layer on desktop so it cannot intercept clicks on the header.
-
-```mermaid
-graph TD
-    App[web/app route + use-chat-workspace-data] -->|RightPanelContentProps| Provider[RightPanelProvider]
-    Provider --> Ctx1[ChatPanelDataContext]
-    Provider --> Ctx2[WorkspaceTreeContext]
-    Provider --> Ctx3[SettingsActionsContext]
-    Ctx1 --> Launcher[RightPanelLauncher tab strip]
-    Ctx1 --> Shell[RightPanelShell]
-    Shell --> Registry[getRightPanelDefinition]
-    Registry --> Canvas[ResizableCanvas desktop]
-    Registry --> Mobile[MobilePanel below 960px]
-```
-
-### Launcher and panels
-
-`RightPanelLauncher` renders four `TabsSubtle` pills in the header with computed badges: Resources shows the count from `getResourceGroups`, Artifacts sums workspace files under the artifacts scope plus generative-UI session blocks (`collectSessionOpenUIBlocks`) plus technical artifacts from `artifactRuns`. Selecting the active panel again closes it (`setRightPanel(null)`).
-
-Panel internals worth knowing:
-
-- `WorkspacePanelContent` renders the tree with `motion/file-tree.tsx` and previews files through `loadWorkspaceFile`; path selection flows through `setSelectedWorkspacePath`. `lib/workspace-path-nav.ts` normalizes tool paths into `agent-workspace/...` targets and routes `agent-workspace/artifacts/...` to the artifacts panel.
-- `ArtifactsPanelContent` mixes three sources: OpenUI HTML artifacts (rendered with the CSP iframe from the [OpenUI system](packages--web-design--openui)), technical artifacts from `prime-agent-artifacts.ts` (diffs via `primeAgentArtifactDiff`, source + output sections), and generative-UI blocks collected from session messages. UX covered in [session presentation](features--session-presentation).
-- `SessionInsightsPanel` computes `SessionInsights` with the pure `deriveSessionInsights`: message counts, bash command count from `presentation.userBash`, IPython cell count from artifacts, RLM child status histogram, refinement success/failure, queued steering/follow-ups, goal, and artifact count. The derivation is unit-tested from the app package (`web/app/src/lib/pi/session-insights-panel.test.tsx`).
-
-### Settings dialog
-
-`SettingsDialog` is a `Dialog` with a fixed sidebar + pane layout. Sections come from `SETTINGS_SECTIONS` in `settings-sections.ts` (appearance, chat, sandbox, providers, llm-models, skills, pi-harness, keybindings, sessions; `isSettingsSectionId` guards deep links). State handling:
-
-- `useSettingsForm` composes per-section form hooks (`useModelDefaultsForm`, `useResourcesForm`) over one dialog-level draft (`ChatPiSettings`), synced from `settings.effective` only when there are no unsaved changes.
-- Saves go through `saveSettings(ChatPiSettingsUpdate)` from `SettingsActionsContext`; the models section commits through `commitModelSettings` with a silent mode for close-time auto-save.
-- Closing with dirty state runs `requestCloseSettings`: it waits while a model save is in flight, prompts a discard dialog for dirty resources, auto-commits dirty models silently, then closes. The discard dialog is nested under the settings dialog root so Base UI tracks Esc correctly.
-- Appearance preferences (`UiPreferences` from `lib/ui-preferences.ts`) are written to `fleet-prime:v1:ui-preferences` immediately and applied via `document.documentElement.dataset.density` and a `reduce-motion` class.
-- Provider sections (`config-panel/sections/provider-credentials-*`, `provider-oauth-sign-in.tsx`, `use-oauth-login-flow.ts`) handle API-key and OAuth credentials through the context callbacks (`onUpdateProvider`, `onRemoveProvider`, `onOAuthLogin`).
-
-The dialog reads everything from the three contexts; it takes only `open`, `onOpenChange`, and an optional `initialTab` from the app.
+![Fleet Prime web app — command palette opening the right panels](images/web-app-command-palette.png)
 
 ## Key abstractions
 
-| Abstraction | File | Notes |
-| --- | --- | --- |
-| `RightPanelContentProps` | `fleet-pi/layout/right-panel-registry.tsx` | single flat data surface all panels receive |
-| `RIGHT_PANEL_REGISTRY` | `fleet-pi/layout/right-panel-registry.tsx` | id → title/icon/loading/refresh/render |
-| `RightPanelProvider` + 3 contexts | `fleet-pi/layout/right-panel-context.tsx` | split contexts, panel selection included |
-| `RightPanelShell` | `fleet-pi/layout/right-panel-shell.tsx` | desktop canvas + mobile dialog for the active panel |
-| `RightPanelLauncher` / `MobilePanel` | `fleet-pi/pi/right-panel-launcher.tsx` | header tab strip with badges; bottom sheet under 960px |
-| `ResizableCanvas` | `fleet-pi/pi/resizable-canvas.tsx` | animated aside with resize handle |
-| `deriveSessionInsights` | `fleet-pi/pi/session-insights-panel.tsx` | pure insights computation |
-| `SETTINGS_SECTIONS` | `fleet-pi/pi/settings-sections.ts` | section registry for the settings sidebar |
-| `useSettingsForm` | `fleet-pi/pi/settings-dialog.tsx` | draft + per-section form orchestration |
+- `RIGHT_PANEL_REGISTRY` / `RIGHT_PANEL_DEFINITIONS` (`web/design/src/components/product/fleet-pi/layout/right-panel-registry.tsx`) — the registry of the four panels: `resources` (badge from resources), `workspace`, `artifacts` (badge from artifacts), `session-insights`. Each definition carries `order`, `title`, `commandLabel`, `commandKeywords` (for the command palette), icons, test ids, badge/loading/refresh sources, and a lazily imported `component`.
+- `RightPanel` type (`web/design/src/lib/canvas-utils.ts`, aliasing `RightPanelState` from `web/protocol`) — `resources | workspace | artifacts | session-insights | null`; `null` means closed.
+- `RightPanelLauncher` / `RightPanelTabsFromContext` / `MobilePanel` (`web/design/src/components/product/fleet-pi/pi/right-panel-launcher.tsx`) — the tab strip, reopen trigger, and mobile `<dialog>` panel.
+- `RightPanelProvider` and the three contexts (`web/design/src/components/product/fleet-pi/layout/right-panel-context.tsx`) — `ChatPanelDataContext`, `WorkspaceTreeContext`, and `SettingsActionsContext` with hooks `useChatPanelDataContext`, `useWorkspaceTreeContext`, `useSettingsActionsContext`.
+- `SettingsDialog` (`web/design/src/components/product/fleet-pi/pi/settings-dialog.tsx`) — the settings surface, navigated by `SETTINGS_SECTIONS` from `web/design/src/components/product/fleet-pi/pi/settings-sections.ts`.
+- `DEFAULT_FLEET_PANEL_KEYBINDINGS` (`web/app/src/lib/pi/panel-keybindings.ts`) — the configurable panel keybindings consumed by the `usePanelKeybindings` hook; the pattern every keybinding in the product follows (defaults in a matching object, localStorage overrides under `fleet-prime:v1:panel-keybindings`, never hardcoded matches).
+- Section components under `web/design/src/components/product/fleet-pi/pi/config-panel/` — `PersonalizationSection`, `ProviderCredentialsSection`, `ModelDefaultsSection`, `ResourcesSection` (with `HarnessRuntimeSection`), `SandboxProviderSection`, plus `shared/` helpers (`provider-credential-fields`, `provider-brand-icon`, `settings-mappers`, `model-patterns`, `provider-metadata`).
+- Form hooks `useModelDefaultsForm` and `useResourcesForm` (`web/design/src/components/product/fleet-pi/pi/settings/`).
+
+## How it works
+
+### Right panels
+
+`web/app/src/lib/pi/chat-workspace-shell.tsx` mounts `RightPanelProvider`, supplying chat panel data, workspace tree state, and settings actions; `RightPanelShell` and `ChatWorkspaceLayout` render the desktop `ResizableCanvas` (`web/design/src/components/product/fleet-pi/pi/resizable-canvas.tsx`) and the mobile dialog. The launcher reads panel state from context — no prop threading from the route — and renders `TabsSubtle` items from `RIGHT_PANEL_DEFINITIONS`. Badges are computed per source: resources count from `getResourceGroups`, artifacts count from workspace files under the `artifacts` scope plus session OpenUI blocks plus technical artifacts. Clicking the active tab sets the panel to `null` (closed); `RightPanelTrigger` offers a reopen pill when no panel is open on desktop.
+
+The desktop canvas and the mobile dialog must never fight over the browser top layer: `MobilePanel` watches the `CHAT_PANEL_BREAKPOINT_PX` (960) media query and closes itself without notifying when the desktop canvas takes over (`suppressCloseRef` guards the async `close` event). Breakpoint-synced class strings in `web/design/src/lib/layout-constants.ts` (`DESKTOP_PANEL_ONLY`, `DESKTOP_PANEL_HIDDEN_FLEX`) keep CSS and JS in agreement.
+
+Keyboard access goes through `web/app/src/lib/pi/panel-keybindings.ts`: `usePanelKeybindings` reads defaults from `DEFAULT_FLEET_PANEL_KEYBINDINGS` (`Ctrl/Cmd+Shift+1/2/3` toggle Resources/Workspace/Artifacts, `Escape` closes the panel, `Ctrl/Cmd+Shift+P` focuses the panel, `Ctrl/Cmd+Shift+C` returns focus to chat), merges localStorage overrides, and focuses the composer via the `[data-fleet-chat-focus]` marker. The settings dialog's Keybindings pane documents these and reminds that every shortcut also has a visible control.
+
+```mermaid
+graph TD
+    SHELL["web/app chat-workspace-shell.tsx"] -->|"provides state"| CTX["RightPanelProvider<br/>chat panel / workspace tree / settings contexts"]
+    CTX --> REG["RIGHT_PANEL_REGISTRY<br/>right-panel-registry.tsx"]
+    REG -->|"lazy components"| P1["ResourcesPanel"]
+    REG --> P2["WorkspacePanel"]
+    REG --> P3["ArtifactsPanel"]
+    REG --> P4["SessionInsightsPanel"]
+    CTX --> L["RightPanelLauncher<br/>TabsSubtle + badges"]
+    L -->|"setRightPanel"| CTX
+    KB["DEFAULT_FLEET_PANEL_KEYBINDINGS<br/>web/app panel-keybindings.ts"] -->|"usePanelKeybindings"| CTX
+    CTX --> CANVAS["ResizableCanvas desktop ≥960px"]
+    CTX --> MOBILE["MobilePanel dialog <960px"]
+```
+
+### Settings dialog
+
+`SettingsDialog` opens from `web/app` as a lazy chunk, optionally with an `initialTab`. The body is a Base UI `Dialog` containing a `SidebarProvider` nav (desktop) and `DiscreteTabs` (mobile), with a breadcrumb header. Sections are defined in the `SETTINGS_SECTION_REGISTRY` object — `appearance`, `chat`, `sandbox`, `providers`, `llm-models`, `skills`, `pi-harness`, `keybindings`, `sessions`, ordered 10–90 — and resolved through `SETTINGS_SECTIONS` and `isSettingsSectionId`.
+
+State flows through `useSettingsForm`, a thin composer over the per-section hooks. It holds a `ChatPiSettings` draft seeded from `settings.effective`, delegates resource-package rows to `useResourcesForm` and model curation/discovery to `useModelDefaultsForm`, and saves per section via `saveSection` (`saveSettings` from `SettingsActionsContext`, which `web/app` backs with the `/api/chat/settings` route). Model changes commit through `commitModelSettings` with a baseline ref for dirty tracking; saves toast via the `notify` facade. Closing is guarded by `requestCloseSettings`: it returns `wait` while the model list is saving, tries a silent model commit, and otherwise raises the discard prompt — a nested `AlertDialog` under the same `Dialog` root so Base UI tracks nested dialogs for Esc handling.
+
+The Appearance pane writes `UiPreferences` (density, motion) to `document.documentElement` (`data-density`, `reduce-motion` class) and persists them under `fleet-prime:v1:ui-preferences`; the Sessions pane holds only local preferences, since provider credentials, OAuth, models, sandbox configuration, and workspace selection are Fleet Prime/CLI-owned. Provider credentials are managed by `ProviderCredentialsSection` with the OAuth sign-in flow (`use-oauth-login-flow.ts`) and controller (`use-provider-credentials-controller.ts`); `SandboxProviderSection` updates the sandbox provider; `ResourcesSection` (scopes `skills` and `harness`) edits packages, skills, themes, prompts, extensions, and skill-command settings with `HarnessRuntimeSection` for harness options.
 
 ## Integration points
 
-- `web/app/src/routes/index.tsx` mounts `RightPanelProvider`, `ChatWorkspaceLayout` (header slots + panel), `RightPanelShell`, and `SettingsDialog`; `web/app/src/lib/pi/use-chat-workspace-data.ts` and `use-right-panel-context-value.ts` assemble the data.
-- Panel ids and the `fleet.open_panel` action schema live in `web/protocol/src/fleet-contract.ts`; OpenUI `PanelAction` components emit that action, and the app decodes it to open panels. See [OpenUI](packages--web-design--openui).
-- Artifacts data comes from `presentation.artifactRuns` and `messages`, both protocol types (`PrimeAgentSessionPresentation`, `ChatMessage`).
-- Workspace tree/file loading goes through app hooks calling `/api/workspace` handlers; see [web server](packages--web-server).
+- [Web app](packages--web-app) — mounts the provider/shell and supplies `SettingsActionsContext` from `use-chat-workspace-data.ts`.
+- [Providers and models](features--providers-and-models) — the provider credentials, OAuth, and model discovery surfaces configured here.
+- [OpenUI artifacts](features--openui-artifacts) — the Artifacts panel renders generative-UI blocks and HTML artifacts.
+- [Workspace browsing](features--workspace-browsing) — the Workspace panel and artifact file trees.
+- [Session presentation](features--session-presentation) — data rendered by the Session insights panel.
+- [Web design system](packages--web-design) — the `ui/` primitives (`sidebar`, `dialog`, `field`, `select`, `tabs`) these surfaces compose.
+- [Web API](api--web-api) — the HTTP endpoints behind `saveSettings`, provider updates, resources, and the workspace tree.
 
 ## Entry points for modification
 
-- **Add a fifth panel**: extend `RightPanelIdSchema` in `web/protocol/src/fleet-contract.ts` (protocol change, requires the adapter contract review), add a `RIGHT_PANEL_REGISTRY` entry, add a launcher tab in `right-panel-launcher.tsx`, and supply any new data fields through `RightPanelContentProps`.
-- **Add a settings section**: append to `SETTINGS_SECTIONS` and render it in `SettingsDialogPaneContent`; form state belongs in a `settings/use-*` hook if it needs draft tracking.
-- **Change panel sizing**: `lib/canvas-utils.ts` (min/max, storage key) and `lib/layout-constants.ts` (breakpoint, viewport ratio).
-- **Change badge counts**: `RightPanelLauncher` computes them from `getResourceGroups`, `collectSessionOpenUIBlocks`, and `artifactRuns`.
+- Adding a panel: add a definition to `RIGHT_PANEL_REGISTRY` in `web/design/src/components/product/fleet-pi/layout/right-panel-registry.tsx` (order, labels, keywords, test ids, badge/loading sources), wire a lazy component, extend `RightPanelState` in `web/protocol`, and add a keybinding action to `FleetPanelKeybindingAction` with a default in `DEFAULT_FLEET_PANEL_KEYBINDINGS` — never a hardcoded key check.
+- Adding a settings section: add an entry to `SETTINGS_SECTION_REGISTRY` in `web/design/src/components/product/fleet-pi/pi/settings-sections.ts`, implement the pane in `web/design/src/components/product/fleet-pi/pi/settings-dialog.tsx` (or extract a section component under `config-panel/sections/`), and map persisted fields in `config-panel/shared/settings-mappers.ts`.
+- New user preference: extend `UiPreferences` in `web/design/src/lib/ui-preferences.ts` with a default; the dialog reads/writes it through `updatePreference`.
+- Changing save/discard semantics: `useSettingsForm` and `requestCloseSettings` in `web/design/src/components/product/fleet-pi/pi/settings-dialog.tsx` own the draft lifecycle.
 
 ## Key source files
 
-| File | Role |
+| File | Purpose |
 | --- | --- |
-| `web/design/src/components/fleet-pi/layout/right-panel-registry.tsx` | panel definitions + content props surface |
-| `web/design/src/components/fleet-pi/layout/right-panel-context.tsx` | provider + narrowed contexts |
-| `web/design/src/components/fleet-pi/layout/right-panel-shell.tsx` | active panel renderer |
-| `web/design/src/components/fleet-pi/layout/chat-workspace-layout.tsx` | workspace grid shell |
-| `web/design/src/components/fleet-pi/pi/right-panel-launcher.tsx` | launcher tabs + mobile panel |
-| `web/design/src/components/fleet-pi/pi/resizable-canvas.tsx` | desktop panel container |
-| `web/design/src/components/fleet-pi/pi/session-insights-panel.tsx` | insights derivation |
-| `web/design/src/components/fleet-pi/pi/settings-dialog.tsx` | settings shell + save/discard flow |
-| `web/design/src/components/fleet-pi/pi/settings-sections.ts` | section registry |
-| `web/design/src/lib/canvas-utils.ts` | panel width + theme persistence |
-| `web/design/src/lib/ui-preferences.ts` | UI preference storage |
-| `web/protocol/src/fleet-contract.ts` | panel ids, open-panel action schema |
-
-## Related
-
-- [Web design](packages--web-design) — package overview
-- [Session presentation](features--session-presentation) — panel UX (insights, artifacts)
-- [OpenUI component system](packages--web-design--openui) — artifacts and PanelAction
-- [Web app](packages--web-app) — the host that assembles panel data
+| `web/design/src/components/product/fleet-pi/layout/right-panel-registry.tsx` | Panel definitions, lazy panel components, badge/loading sources. |
+| `web/design/src/components/product/fleet-pi/layout/right-panel-context.tsx` | The three contexts (`ChatPanelData`, `WorkspaceTree`, `SettingsActions`) and `RightPanelProvider`. |
+| `web/design/src/components/product/fleet-pi/pi/right-panel-launcher.tsx` | Panel tabs/trigger, badge computation, and the mobile `MobilePanel` dialog. |
+| `web/design/src/components/product/fleet-pi/pi/resizable-canvas.tsx` | Desktop resizable panel canvas. |
+| `web/design/src/components/product/fleet-pi/pi/settings-dialog.tsx` | Settings dialog shell, `useSettingsForm`, panes, and the discard flow. |
+| `web/design/src/components/product/fleet-pi/pi/settings-sections.ts` | `SETTINGS_SECTION_REGISTRY` and section id/type helpers. |
+| `web/design/src/components/product/fleet-pi/pi/config-panel/sections/provider-credentials-section.tsx` | Provider credentials, OAuth sign-in, remove/update flows. |
+| `web/design/src/components/product/fleet-pi/pi/config-panel/sections/model-defaults-section.tsx` | Model curation, discovery, and defaults. |
+| `web/design/src/components/product/fleet-pi/pi/settings/use-model-defaults-form.ts` | Model slice of the settings form (filter, discovery, commit/baseline). |
+| `web/design/src/components/product/fleet-pi/pi/settings/use-resources-form.ts` | Resource package rows and resource draft reconciliation. |
+| `web/design/src/lib/ui-preferences.ts` | `UiPreferences` type, defaults, storage key, and reader. |
+| `web/app/src/lib/pi/panel-keybindings.ts` | `DEFAULT_FLEET_PANEL_KEYBINDINGS` and the `usePanelKeybindings` hook. |

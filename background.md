@@ -1,19 +1,11 @@
 # Background
 
-Active contributors: Zachary BENSALEM, Sebastian Müller, Seth Karten, kt
+**Active contributors:** Zachary BENSALEM, Mario Zechner
 
-Design rationale for Fleet Prime Agent. These pages record why the repo is
-shaped the way it is today: the decisions that moved the engine out of the
-tree, the boundaries between browser and server, and the policies that keep
-dependency upgrades cheap.
+This section holds the context that does not fit in reference pages: why the architecture looks the way it does, and the repository's history told through its commits.
 
-- [Design decisions](background--design-decisions) — the why-history: de-vendoring,
-  the web purity rule, transport choice, singletons, capability negotiation,
-  installer coexistence, and dependency policy.
-- [Cleanup opportunities](cleanup-opportunities) — verified leftovers
-  from the vendored era that the decisions below made obsolete.
+- [Design decisions](background--design-decisions) — the "why" behind each architectural choice, the alternatives that were considered, and the trade-offs accepted, mined from `docs/guides/`, commit messages, and the code itself.
+- [Lore](lore) — the story of Fleet Prime Agent told through verified commits: the vendored-runtime era and its end, the pnpm unification, how the package got its name.
+- [Cleanup opportunities](cleanup-opportunities) — specific, verified leftover candidates in the current tree: dead stubs, doc drift, kept-for-compatibility shims, with effort and risk estimates.
 
-For current architecture rather than history, see
-[Architecture](overview--architecture). The ADR-style record from the
-vendored era lives in `docs/adr/` and is summarized in
-[Design decisions](background--design-decisions).
+Start with the design decisions if you want to understand the code; start with the lore if you want to understand the repo.

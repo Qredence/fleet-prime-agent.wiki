@@ -1,215 +1,142 @@
-# Event mapper
+# event-mapper: daemon events to chat frames
 
-Active contributors: Zachary BENSALEM
+## Active contributors
 
-`web/server/src/event-mapper.ts` (1862 lines) contains the pure translation
-layer between the Prime Agent runtime event unions and the Fleet wire format.
-Given an `EventMapperState` and one `AgentConnectionEvent`, it returns zero or
-more `ChatStreamEvent` frames. No I/O, no imports of the bridge or handlers:
-all session-local state lives in the caller-supplied state object, which the
-[PrimeBridge](packages--web-server--prime-bridge) creates per session via
-`createEventMapperState`.
+- Zachary BENSALEM
 
 ## Purpose
 
-- Convert engine lifecycle, streaming, and tool events into browser-safe
-  frames defined by [web-protocol](packages--web-protocol).
-- Maintain per-run identity: run ids, message ids, accumulated text, tool
-  parts, and reasoning steps.
-- Derive the Fleet-only session presentation (`PrimeAgentSessionPresentation`:
-  userBash, rlmChildren/rlmTree, refinements, goal, recap, artifactRuns) and
-  emit `presentation` frames when it changes.
-- Enforce the adapter contract's privacy policy: raw model thinking is never
-  forwarded; only controlled `reasoning` summary frames leave the server.
+`web/server/src/event-mapper.ts` is the pure translation layer between the engine and the browser. It converts one upstream `AgentConnectionEvent` into zero or more `ChatStreamEvent` frames from the [chat protocol](packages--web-protocol), and converts persisted `AgentMessage` transcripts into hydrated `ChatMessage` arrays. It has no I/O and no references to the bridge or HTTP: all session-local state lives in an `EventMapperState` created per session by `createEventMapperState`.
 
-The audited mapping ledger and privacy policy live in
-`web/docs/architecture/fleet-adapter-contract-v1.md`
-(see [daemon protocol](api--daemon-protocol)).
+Everything the browser renders — deltas, tool cards, reasoning phases, RLM children, compaction, retries — is shaped here.
 
 ## Key abstractions
 
-| Name | File path | Description |
-| --- | --- | --- |
-| `mapAgentConnectionEvent` | `web/server/src/event-mapper.ts` | Entry point for connection-level events (`session_event` envelope plus connection-only kinds) |
-| `mapAgentSessionEvent` | `web/server/src/event-mapper.ts` | Entry point for the inner engine union; kept for tests and the presentation-rebuild path |
-| `EventMapperState` / `createEventMapperState` | `web/server/src/event-mapper.ts` | Mutable per-session state: runId, messageSeq, current text/tool parts, reasoning, presentation, userBash tracking |
-| `categorizeTool` | `web/server/src/event-mapper.ts` | Maps raw tool names to categories: kernel, system, question, plan, rlm, mcp, custom |
-| `toPascalCase` | `web/server/src/event-mapper.ts` | Tool-name casing for frame types (`tool-Bash`), with `IPython` and short-acronym special cases |
-| `createFleetErrorEnvelope` | `web/server/src/event-mapper.ts` | Heuristic error classification into a `FleetErrorEnvelope` with remediation action |
-| `computeRlmExecutionTree` | `web/server/src/event-mapper.ts` | Builds the RLM node tree (depths, parent/child edges) from flat child updates |
-| `normalizeDaemonQuestions` | `web/server/src/event-mapper.ts` | Canonicalizes heterogeneous daemon question payloads (question/prompt/title, camel/snake flags) |
-| `toChatMessagesFromAgentMessages` | `web/server/src/event-mapper.ts` | Cold hydration: transcript `AgentMessage[]` → `ChatMessage[]` with tool results joined to calls |
-| `reasoningFrame` / `REASONING_COPY` | `web/server/src/event-mapper.ts` | Controlled reasoning summary phases with fixed copy, no raw thinking content |
+- `EventMapperState` — per-session accumulator: `runId`, `currentMessageId`, `currentText`, `currentToolParts`, reasoning steps/phase, `userMessages`, `inRun`, and the live `presentation`.
+- `mapAgentConnectionEvent` — the entry point the bridge subscribes to; handles the connection-level envelope kinds.
+- `mapAgentSessionEvent` — the inner union entry point (core agent events + session-specific events), kept for mapper tests and transcript rebuilds.
+- `categorizeTool` — maps a raw tool name to `{ category, toolName, serverName }` with categories `kernel`, `system`, `question`, `plan`, `rlm`, `mcp`, `custom`; MCP tools (`mcp__server_tool` or names containing `/`) are split into server + tool.
+- `makeToolType` — tool part frame type `tool-<PascalCase(name)>` (`ipython` becomes `tool-IPython`, thinking becomes `tool-Thinking`).
+- `createFleetErrorEnvelope` — heuristic error classification into `FleetErrorEnvelope` codes.
+- `normalizeDaemonQuestions` / `normalizedQuestionsToClarification` / `normalizedQuestionsToWire` — canonicalization of heterogeneous daemon question shapes.
+- `toChatMessagesFromAgentMessages` — transcript hydration with positional ids and tool-result joining.
+- `computeRlmExecutionTree` — builds `PrimeAgentRlmTree` (nodes, depths, root children) from flat `PrimeAgentRlmChild` records.
+- `browserSafePayload` / `PRIVATE_PAYLOAD_KEY` — recursive payload redaction of keys matching `api key`, `access/refresh token`, `password`, `secret`, `authorization`, `sessionDir`, `fullOutputPath`, `harnessStatePath` to `"[redacted]"`.
+- `withOAuthBindingGuidance` — rewrites the upstream "Stored OAuth credentials are not bound to ..." error into a recovery instruction for MCP re-login.
 
-## Connection-level mapping
+## How it works
 
-`mapAgentConnectionEvent` handles the connection seam's envelope. The engine
-union arrives inside `session_event`; the connection adds kinds the engine
-never had:
+### Layers of the mapping
 
-| `AgentConnectionEvent` | Mapped frames |
+`mapAgentConnectionEvent` dispatches on the connection-level envelope, then `session_event` unwraps into the engine-internal `AgentSessionEvent` union:
+
+```mermaid
+graph TD
+    Daemon["Daemon AgentConnectionEvent"] --> SE["session_event"]
+    Daemon --> REPL["session_replaced / session_resynced"]
+    Daemon --> EXT["extension_ui_request"]
+    Daemon --> ERREXT["extension_error"]
+    Daemon --> CLOSED["closed"]
+    Daemon --> SIDE["side_question_event"]
+    Daemon --> STATUS["session_status"]
+    Daemon --> MISC["connection_status / heartbeats_changed (suppressed)"]
+    SE --> CORE["mapCoreAgentEvent (AgentEvent)"]
+    SE --> SPEC["mapSessionSpecificEvent (AgentSessionEvent)"]
+    CORE --> FRAMES["ChatStreamEvent frames"]
+    SPEC --> FRAMES
+    REPL --> FRAMES
+    EXT --> FRAMES
+    ERREXT --> FRAMES
+    CLOSED --> FRAMES
+    SIDE --> FRAMES
+    STATUS --> FRAMES
+```
+
+### Daemon session events and their mapped outputs
+
+Core agent-loop events (`AgentEvent` from `@earendil-works/pi-agent-core`):
+
+| Daemon event | Mapped output |
 | --- | --- |
-| `session_event` | delegates to `mapAgentSessionEvent` |
-| `session_replaced` | `agent_settled` state + synthetic `done` with `sessionReset: true`; run state reset |
-| `session_resynced` | same as `session_replaced`, plus a `presentation` frame restoring parent/RLM tree from the snapshot |
-| `extension_ui_request` | one `tool` frame of type `tool-Question` (normalized questions included) for the dialog registry |
-| `extension_error` | `error` frame with `EXTENSION_ERROR` envelope |
-| `closed` | `error` frame only when the close carried an error |
-| `side_question_event` | browser-safe `payload` frame (`sideQuestion` kind) |
-| `session_status` | `presentation` frame only when a recap is present |
-| `connection_status`, `heartbeats_changed` | suppressed (bookkeeping) |
+| `agent_start` | `state: agent_start` + reasoning phase `waiting` |
+| `agent_end` | payload frames for runtime roles, reasoning `complete`, `state: agent_settled`, terminal `done` with the finalized message |
+| `turn_start` / `turn_end` | `state: turn_start` / `state: turn_end`, reasoning `context` on start |
+| `message_start` | user messages become a `message` frame; assistant messages open the current message id |
+| `message_update` | delegates to `mapAssistantStreamEvent` (below) |
+| `message_end` | authoritative final assistant message; emits a `message` frame only when it carries images or errors |
+| `tool_execution_start` / `tool_execution_update` / `tool_execution_end` | upserted `tool` part frames with states `input-streaming` then `output-available` / `output-error` |
 
-Unknown connection events return `[]` so a runtime upgrade cannot break the
-stream; exhaustiveness over the engine union is enforced at compile time by
-the `never` check in `mapSessionSpecificEvent`'s default branch.
+Assistant streaming sub-events (`AssistantMessageEvent`): `start` and `text_delta` allocate the run-scoped assistant message id and emit reasoning `responding` + `delta` frames; `thinking_delta`/`thinking_start` emit reasoning `planning`; `done` records the authoritative terminal message (append semantics so earlier run text is preserved); `text_start`/`text_end`/`toolcall_*`/`error`/`thinking_end` are absorbed.
 
-## Core agent-loop mapping
+Session-specific events (`AgentSessionEvent` extensions):
 
-`mapCoreAgentEvent` covers the shared `AgentEvent` union:
+| Daemon event | Mapped output |
+| --- | --- |
+| `compaction_start` / `compaction_end` | reasoning `recovering` + `compaction` frames; `compaction_end` also emits a `compaction` presentation artifact |
+| `auto_retry_start` / `auto_retry_end` | reasoning `recovering` + `retry` frames with attempt counters and error envelopes |
+| `session_action_update` | `queue` frame (`steering`, `followUp`) |
+| `auth_stale` | reasoning `error` + `error` frame asking the user to re-authenticate |
+| `ipython_sent_agent_message` | remembers subagent messages per `toolCallId` (later merged into tool `output`/`result` details as `sentAgentMessages`) and emits a `tool-IPython` frame plus a `state` note |
+| `session_info_changed` / `thinking_level_changed` / `service_tier_changed` | `presentation` frames updating session name / thinking level / service tier |
+| `rlm_child_update` | `presentation` frame (children + computed tree + `rlm` artifact) and an `rlm` frame |
+| `recap_update` | `presentation` frame with recap (+ `recap` artifact) |
+| `bash_start` / `bash_output` / `bash_end` | user-bash presentation entries and `bash` artifacts (output truncated via `truncateTail`) |
+| `refine_complete` / `refine_failed` | `presentation` frames appending to `refinements` (+ `refinement` artifacts) |
+| unknown future events | silently ignored (forward-compatible) |
 
-- `agent_start` — `resetRun` mints a new run id
-  (`run-<base36 time>-<random>`), zeroes message ids and tool parts, and
-  emits `state.agent_start` plus a `reasoning` frame in phase `waiting`.
-- `turn_start` / `turn_end` — `state` frames; `turn_start` moves reasoning
-  to `context`.
-- `message_start` — user messages become `message` frames with ids
-  `${runId}-uN`; assistant messages allocate `${runId}-aN` lazily.
-- `message_update` — delegates to `mapAssistantStreamEvent` for deltas.
-- `message_end` — remembers the authoritative assistant message; emits a
-  `message` frame only when it carries image or error parts.
-- `tool_execution_start/update/end` — upserts a `ChatToolPart` keyed by
-  `toolCallId` (merging partial results, duration, error envelope) and emits
-  `tool` frames; start also flips reasoning to `executing`.
-- `agent_end` — remembers the final assistant message, emits `payload`
-  frames for runtime roles (bashExecution, custom, branchSummary,
-  compactionSummary), then `reasoning: complete`, `state.agent_settled`, and
-  the terminal `done` frame built by `finalizeAssistantMessage`.
+Connection-level kinds beyond `session_event`:
 
-`mapAssistantStreamEvent` handles the provider stream: `text_delta` appends
-to `currentText` and emits a `delta` frame plus reasoning phase
-`responding`; `thinking_delta` and `thinking_start` emit only the reasoning
-phase `planning` and discard the content; `done` merges the terminal
-assistant message (some providers send final text only there — append, never
-replace, skipping the delta-equivalent suffix).
+- `session_replaced` (runtime rebuilt via new/switch/fork/import) and `session_resynced` (snapshot reattached after daemon recovery): reset the run and emit a synthetic `done` with `sessionReset: true`; resyncs also rebuild parent/RLM presentation state from the snapshot.
+- `extension_ui_request`: forwarded as a `tool-Question` tool frame (`input.kind: "extension"`) for the bridge's dialog registry to resolve.
+- `extension_error` and `closed` (with error): `error` frames carrying `EXTENSION_ERROR` or a classified envelope.
+- `side_question_event`: a browser-safe `payload` part (`sideQuestion`).
+- `session_status`: `presentation` recap update when a recap is present; heartbeats and clean closes are bookkeeping only.
+- `connection_status` / `heartbeats_changed`: suppressed.
 
-## Session-specific mapping
+### Phases of a turn
 
-`mapSessionSpecificEvent` covers the rest of the `AgentSessionEvent` union.
-Most cases derive presentation updates:
+A run (`resetRun` on `agent_start`) produces a fresh `runId` (`run-<timestamp36>-<rand>`) and message sequence. The reasoning presentation walks the controlled phases `waiting`, `context`, `planning`, `executing`, `responding`, `recovering`, then `complete` (or `error`) — each with fixed user-facing copy from `REASONING_COPY` (e.g. `waiting` shows "Preparing run", `recovering` "Recovering after retry"). Steps accumulate in `state.reasoningSteps`; each `reasoning` frame carries `phase`, `steps`, `streaming`, `startedAt`, `elapsedMs`, and a `restingLabel`. Detailed model thinking is deliberately excluded from the transcript; only these controlled labels reach the browser.
 
-- `compaction_start/end` — `compaction` frames; the end frame carries
-  summary, tokensBefore, firstKeptEntryId, and an error envelope run through
-  `withOAuthBindingGuidance`. A successful compaction also upserts a
-  `compaction` artifact into the presentation.
-- `auto_retry_start/end` — `retry` frames with attempt counters and
-  envelopes; reasoning moves to `recovering` or `error`.
-- `session_action_update` — `queue` frame listing steering and follow-up
-  text.
-- `auth_stale` — `error` frame with an `AUTH_CREDENTIAL_EXPIRED` envelope.
-- `rlm_child_update` — `safeRlmChild` strips non-serializable fields, the
-  flat children list is folded into `computeRlmExecutionTree`, and both a
-  `presentation` frame (children + tree + `rlm` artifact) and an `rlm` frame
-  are emitted.
-- `bash_start/output/end` — user-bash runs tracked in
-  `presentation.userBash` (output appended with `truncateTail`, status
-  derived from exitCode/cancelled/error) and mirrored as bash artifacts.
-- `refine_complete/failed` — refinement records plus `refinement` artifacts.
-- `goal_update`, `recap_update`, `session_info_changed`,
-  `thinking_level_changed`, `service_tier_changed` — presentation field
-  updates.
-- `ipython_sent_agent_message` — remembers subagent messages per toolCallId
-  (`browserSafePayload`-sanitized) and enriches the IPython tool part's
-  result details.
+### Tool-call lifecycle states
 
-## Reasoning privacy policy
+A tool part (`ChatToolPart`) moves through exactly these states:
 
-The adapter advertises `reasoning-summary-v1` (see
-[FLEET_ADAPTER_CAPABILITIES](packages--web-protocol) in web-protocol). Raw
-`thinking_delta` content never becomes a wire frame and never enters the
-transcript: `finalizeAssistantMessage` assembles the `done` message from
-`currentText`, tool parts, images, and errors only. Instead, the mapper emits
-`reasoning` frames with phase-keyed fixed copy (`waiting`, `context`,
-`planning`, `executing`, `responding`, `recovering`, `complete`, `error`),
-step titles/bodies from `REASONING_COPY`, timing (`startedAt`, `elapsedMs`),
-and a `restingLabel`. The browser renders this as a `tool-FleetReasoning`
-presentation part only when the capability is advertised.
+1. `input-streaming` — set on `tool_execution_start` (and refreshed by `tool_execution_update` with `partialResult`).
+2. `output-available` — on `tool_execution_end` success, with `output`/`result`, optional `durationMs`.
+3. `output-error` — on `tool_execution_end` with `isError`, plus a `FleetErrorEnvelope` extracted by `extractToolErrorText` (checks `error`, `stderr`, `message`, `details`, then content blocks).
 
-## Error classification
+Parts are upserted per `toolCallId` in `currentToolParts` and merged into the finalized assistant message on `done`. The same states apply when hydrating persisted transcripts, where `toolResult` messages are joined back to their call by `toolCallId` search across emitted messages.
 
-`createFleetErrorEnvelope` pattern-matches error text into a
-`FleetErrorEnvelope` (`code`, `message`, `isTerminal`, `remediation`):
+### Error classification
 
-| Code | Trigger words | Remediation |
-| --- | --- | --- |
-| `AUTH_CREDENTIAL_EXPIRED` | auth, stale, expired/invalid token | `open_settings_tab` |
-| `RATE_LIMIT` | rate limit, 429, quota | `retry_turn` |
-| `CONTEXT_OVERFLOW` | context length, maximum context, overflow | `compact_context` |
-| `KERNEL_CRASH` | kernel died/crashed/restart | `restart_kernel` |
-| `TOOL_TIMEOUT` | timeout, timed out | `retry_turn` |
-| `UNKNOWN_ERROR` | fallback | none |
+`createFleetErrorEnvelope` maps message text to codes: `AUTH_CREDENTIAL_EXPIRED` (terminal, remediation `open_settings_tab`), `RATE_LIMIT` (`retry_turn`), `CONTEXT_OVERFLOW` (`compact_context`), `KERNEL_CRASH` (`restart_kernel`), `TOOL_TIMEOUT` (`retry_turn`), else `UNKNOWN_ERROR`. `EXTENSION_ERROR` is produced by the connection-level `extension_error` case, and `NETWORK_DISCONNECTED` is added by `wrapApiHandler` in `web/server/src/wrap-api-handler.ts` for daemon transport failures.
 
-`withOAuthBindingGuidance` rewrites the raw upstream OAuth binding error
-(stored credentials are endpoint-bound since upstream 0.8.0) into a
-recoverable instruction to re-run `/mcp login <name>`.
+### Transcript hydration
 
-## Tool categorization and payload safety
-
-`categorizeTool` decides the browser card category: `ipython`/`jupyter` →
-kernel; bash/sh/terminal plus file tools (edit, write, read, glob, grep) →
-system; `tool-question*`/`question`/`ask_question` → question;
-`plan*`/`todo*` → plan; `task`/`agent`/`rlm`/`subagent*` → rlm;
-`mcp__server_tool` or `server/tool` → mcp with extracted `serverName`;
-anything else → custom. Frame types are `tool-<PascalCase>` via `makeToolType`
-(with `tool-Thinking` reserved).
-
-`browserSafePayload` deep-copies payloads while redacting keys matching
-`api[_-]?key|access[_-]?token|refresh[_-]?token|password|secret|authorization|sessionDir|fullOutputPath|harnessStatePath`
-and dropping non-JSON values, so tool inputs and results forwarded to the
-browser cannot leak credentials or local paths.
-
-## Cold hydration
-
-`toChatMessagesFromAgentMessages(messages, sessionId)` rebuilds the transcript
-for `GET /api/chat/session` and `POST /api/chat/resume`:
-
-- Message ids are positional `${sessionId}-mN`.
-- Assistant and user messages map through `toChatMessageFromAssistant` /
-  `toChatMessageFromUser` (text, images, and terminal error parts only).
-- `toolResult` messages are joined back onto the matching `toolCallId` part
-  in a preceding message; unjoined results become standalone tool frames.
-- Runtime roles (`bashExecution`, `custom`, `branchSummary`,
-  `compactionSummary`, others) become `payload` parts; `custom` with
-  `display: false` is dropped.
+`toChatMessagesFromAgentMessages` assigns positional ids `${sessionId}-m<N>` (these are the ids plan sidecars key on), maps `user`/`assistant` messages, turns `toolResult` messages into attached tool outputs, and converts engine runtime roles into payload parts: `bashExecution`, `custom` (skipped when `display: false`), `branchSummary`, and `compactionSummary`.
 
 ## Integration points
 
-- [PrimeBridge](packages--web-server--prime-bridge) owns one `EventMapperState` per session and
-  calls `mapAgentConnectionEvent` inside its subscription; it also consumes
-  `createEventMapperState`, `normalizeDaemonQuestions`, and the hydration
-  helpers.
-- Handlers use `normalizeSessionListRow` and hydration indirectly through the
-  bridge; `handleChatPost` reads `mapperState.inRun`/`currentMessageId` via
-  `chooseChatStartId`.
-- Web-protocol defines every emitted type (`ChatStreamEvent`, `ChatToolPart`,
-  `FleetErrorEnvelope`, presentation types).
+- [prime-bridge](packages--web-server--prime-bridge) — creates the per-session `EventMapperState` and feeds it every connection event inside the bridge's subscription.
+- [chat protocol](packages--web-protocol) — every emitted frame is a `ChatStreamEvent`; the frame union is documented in [chat stream event](primitives--chat-stream-event).
+- [streaming chat](features--streaming-chat) — the frames produced here are what NDJSON and SSE carry.
+- [tool cards](features--tool-cards) — the `tool-<Name>` frame types and lifecycle states drive the cards.
+- [openui artifacts](features--openui-artifacts) and [session presentation](features--session-presentation) — presentation frames and artifact upserts originate here.
+- [managed kernels](features--managed-kernels) — kernel tool categorization and `ipython_sent_agent_message` handling.
 
 ## Entry points for modification
 
-- New engine event: add a case to `mapCoreAgentEvent` or
-  `mapSessionSpecificEvent`; the exhaustive `never` default forces a decision.
-- New connection event kind: extend `mapAgentConnectionEvent`.
-- New error code or remediation: extend the heuristics in
-  `createFleetErrorEnvelope`.
-- Anything touching privacy (reasoning phases, redaction keys) must stay
-  aligned with `web/docs/architecture/fleet-adapter-contract-v1.md`.
+- New engine event: add a case to `mapSessionSpecificEvent` (or `mapCoreAgentEvent`); the `default` branch ignores future events, so unknown kinds never break the stream.
+- New tool family: extend `categorizeTool`; `makeToolType` derives the frame type automatically.
+- New error signature: extend `createFleetErrorEnvelope` (or add a targeted rewriter like `withOAuthBindingGuidance`).
+- New payload redaction: extend `PRIVATE_PAYLOAD_KEY`.
+- Mapper tests exercise both entry points (`mapAgentConnectionEvent` and the legacy `mapAgentSessionEvent`) under `web/server/src/__tests__/`.
 
 ## Key source files
 
-| File | Notes |
+| File | Purpose |
 | --- | --- |
-| `web/server/src/event-mapper.ts` | The mapper (all functions above) |
-| `web/server/src/prime-agent-presentation.ts` | `stablePresentationId`, `upsertArtifact` used for artifact ids |
-| `web/server/src/__tests__/event-mapper.test.ts` | 1581-line suite covering mapping, hydration, and privacy |
-| `web/docs/architecture/fleet-adapter-contract-v1.md` | Mapping ledger and reasoning privacy policy |
-
-Back to [web server](packages--web-server).
+| `web/server/src/event-mapper.ts` | The entire translation layer: connection/session/core mappers, hydration, question normalization, error envelopes. |
+| `web/server/src/prime-agent-presentation.ts` | Presentation container helpers (`upsertArtifact`, `stablePresentationId`) the mapper uses. |
+| `web/protocol/src/chat-protocol.ts` | The `ChatStreamEvent` union and frame types this file produces. |
+| `web/server/src/wrap-api-handler.ts` | The transport-level `NETWORK_DISCONNECTED` envelope complementing the mapper's stream envelopes. |

@@ -1,127 +1,68 @@
 # Session presentation
 
-Active contributors: Zachary BENSALEM
+**Active contributors:** Zachary BENSALEM
 
-The session presentation is the adapter's running record of everything a session does that does not belong in the message transcript: user bash runs, recursive subagent (RLM) trees, refinements, goal progress, recap text, and the durable artifacts grouped per run. The server maintains it inside the event-mapper state, persists it beside the engine transcript, and ships it to the browser in `presentation` frames and on every terminal `done` frame. The type contract (fields, sanitizers, zod schemas) is documented in [Session presentation primitive](primitives--session-presentation); this page covers how it is produced, persisted, transported, and surfaced.
+## User story
 
-## Purpose
-
-From the user's point of view: the Session insights panel shows live run status, queued messages, goal consumption, refinement and RLM statistics; the Artifacts panel lists every bash run, diff, subagent result, recap, and OpenUI artifact grouped by run; reasoning progress appears as a controlled step list during a turn; and plan-mode turns end in an interactive plan card that survives reload. All of these read from one object, `PrimeAgentSessionPresentation`, so a reloaded tab, a second tab on the same session, and a resumed cold session see the same state.
+The Session Insights panel tells you the session's goal, how many bash commands and IPython cells ran, what the RLM children are doing, and whether refinements succeeded — even after you reload the page. The header shows the session's name the moment the agent renames itself, the effort picker follows engine-side thinking-level changes, and every durable tool output lands in the Artifacts panel with an "Open" action from the chat. None of this is rebuilt from the transcript: the server maintains a revisioned "presentation" record that rides alongside the conversation.
 
 ## How it works
 
-### Production in the event mapper
+**What it is.** `PrimeAgentSessionPresentation` (`web/protocol/src/chat-protocol.ts`) is the engine-side rendering state of a session: a monotonic `revision` plus `sessionName`, `thinkingLevel`, `serviceTier`, `goal`, `recap`, `parent`, `rlmTree`, and the lists `userBash`, `rlmChildren`, `refinements`, and `artifactRuns` (each artifact carrying `kind` — bash, ipython, mcp, rlm, recap, refinement, compaction, openui-html — with status, input, and output). The Zod schema in `web/protocol/src/chat-protocol.zod.ts` validates every write and read.
 
-`mapAgentSessionEvent` in `web/server/src/event-mapper.ts` folds engine events into the presentation held in `EventMapperState`. Every mutation goes through `emitPresentation`, which bumps the monotonic `revision`, stores the snapshot, and wraps it in a `presentation` frame:
+**Computed server-side.** The [event mapper](packages--web-server--event-mapper) owns one presentation per session inside its mapper state and emits a `presentation` frame — bumping `revision` — whenever an engine event changes it: `session_info_changed`, `thinking_level_changed`, `service_tier_changed`, `goal_update`, `recap_update`, `rlm_child_update` (with `computeRlmExecutionTree` recomputing depth/parenting), `refine_complete` / `refine_failed`, and the user-bash lifecycle `bash_start` / `bash_output` / `bash_end` (output capped via `truncateTail`). Bash runs, RLM children, recaps, compactions, and refinements also upsert entries into `artifactRuns` via `upsertArtifact` (`web/server/src/prime-agent-presentation.ts`), giving each a deterministic `stablePresentationId` derived from run/tool ids.
 
-| Engine event | Presentation effect |
-| --- | --- |
-| `session_info_changed`, `thinking_level_changed`, `service_tier_changed`, `session_status` (with recap) | `sessionName`, `thinkingLevel`, `serviceTier`, `recap` fields |
-| `bash_start` / `bash_output` / `bash_end` | `userBash` entry upsert (`upsertUserBash`), plus a matching `bash` artifact via `userBashArtifact` |
-| `rlm_child_update` | `safeRlmChild`-sanitized child replace-by-id, `computeRlmExecutionTree` rebuilds `rlmTree` (parent linkage + BFS depths), an `rlm` artifact mirrors the child, and an `rlm` frame carries the child and tree |
-| `refine_complete` / `refine_failed` | `refinements` array entry (id-replace on complete, append with deterministic id on failure) plus a `refinement` artifact |
-| `goal_update` | `goal` field via `safeGoal` |
-| `recap_update` | `recap` field plus a `recap` artifact |
-| `compaction_end` | a `compaction` artifact with summary, `tokensBefore`, `firstKeptEntryId` |
-| `session_resynced` | mapper state reset, then `parent`/`rlmChildren`/`rlmTree` rebuilt from the recovery snapshot |
+**Persisted and reloaded.** Every emitted presentation frame is written by the bridge (`#persistPresentation`) to `<session-artifacts>/<sessionId>/presentation.json` next to the session transcript — an atomic temp-file-plus-rename write (`writeManagedPrimePresentation`). Generation counters and per-session write chains drop stale writes after a session is replaced or deleted; a write failure dispatches a non-fatal `state` notice ("Some Fleet session details could not be saved…"). On reattach, `loadManagedPrimePresentation` seeds the mapper state, so a reloaded page gets the same presentation via `loadSession`/`resumeSession` responses. Handlers can also add artifacts explicitly: `PUT /api/chat/artifacts` (`handleChatOpenUIArtifactPut`) stores OpenUI HTML pages, and `bridge.upsertPresentationArtifact` bumps the revision and dispatches the update.
 
-Artifact merging uses `upsertArtifact` (`web/server/src/prime-agent-presentation.ts`): runs merge by `runId` (run id is the mapper's current `runId`, falling back to the session id), artifacts within a run merge by `id`, and a run's `endedAt` is set when any of its artifacts leaves `running`. All ids come from `stablePresentationId`, an FNV-1a-hash-suffixed seed sanitizer, so re-emitted or retried records upsert instead of duplicating. Reasoning progress is separate from the presentation: `reasoningFrame` emits `reasoning` frames with a `ChatReasoningPresentation` of controlled copy (`REASONING_COPY` labels per phase), never raw model thought.
+**Revision gating.** Presentation frames can arrive out of order (NDJSON turn stream and SSE replay in parallel), so both client sinks gate on revision: `applyChatStreamEvent` drops any `presentation` event whose `revision` is not greater than the current one, and terminal `done` frames only adopt their embedded presentation when it is newer; the SSE handler in `use-pi-chat.ts` applies the same rule to out-of-turn pushes.
 
-### Transport to the browser
+**Plan presentations.** Plan cards use a separate sidecar: `web/server/src/managed-plan-presentations.ts` stores `ChatPlanPresentation` records (keyed by `assistantMessageId`) at `session-plan-presentations/<sessionId>/presentations.json`. The client upserts them after a plan-mode turn completes or after an Execute/Refine decision (`upsertPlanPresentation` via `PUT /api/chat/session`), and `hydratePlanPresentationMessages` re-injects them into `tool-PlanWrite` parts on load/resume so the card's decision state survives reloads. Records are matched on the canonical `${sessionId}-mN` id or the client id they were first written with, and a `compaction_end` deletes the sidecar — compaction rewrites the transcript prefix, so positional message ids would rebind to unrelated messages.
 
-Three carriers, one object:
+**Client rendering.** The presentation flows out of `usePiChat` into `use-chat-workspace-data.ts`, which derives `artifactRuns` with `derivePrimeAgentArtifactRuns` (merging persisted `artifactRuns` with tool parts from live messages) and applies `presentation.thinkingLevel` to the model state. From there: the Session Insights panel (`web/design/src/components/product/fleet-pi/pi/session-insights-panel.tsx`) renders goal, bash/RLM/refinement counts, and the recap; the Artifacts panel (`artifacts-panel`, wired in the [right panel registry](packages--web-design--panels-settings)) lists `artifactRuns` with diff extraction from `prime-agent-artifacts.ts`; the chat's activity list (`buildActivityItems` in `fleet-pi-agent-chat.tsx`) shows running user-bash commands, active RLM children, and the active goal; and `getActiveSessionLabel` prefers `presentation.sessionName` for the header.
 
 ```mermaid
-flowchart LR
-    E[engine session events] --> M[event mapper]
-    M -->|emitPresentation| SS[mapper state.presentation]
-    SS -->|presentation frame| RB[(ring buffer)]
-    RB -->|SSE /api/chat/events| APP
-    SS -->|attached by chat.ts| DONE[done frame .presentation]
-    DONE -->|NDJSON POST /api/chat| APP[applyChatStreamEvent reducer]
-    SS -->|writeManagedPrimePresentation| FILE[session-artifacts/id/presentation.json]
-    FILE -->|cold session resume| INIT[initialPresentationForSession]
-    INIT --> SS
-    APP -->|revision-gated state| PANELS[Session insights / Artifacts / reasoning / activity]
-    GET["GET /api/chat/session (messages, presentation, planPresentations)"] --> APP
+graph TD
+    E["engine events<br/>goal · rlm · bash · refine · recap · rename"] --> MAP["event mapper<br/>presentation frames, revision++"]
+    MAP --> BR["PrimeBridge<br/>#persistPresentation → presentation.json"]
+    BR --> DISP["#dispatch → ring buffer + listeners"]
+    DISP --> ND["NDJSON turn stream<br/>done frames carry presentation"]
+    DISP --> SSE["SSE /api/chat/events<br/>replay + live pushes"]
+    API["PUT /api/chat/artifacts<br/>OpenUI artifact upsert"] --> BR
+    ND --> GATE["client revision gate<br/>applyChatStreamEvent / SSE handler"]
+    SSE --> GATE
+    GATE --> UI["Session insights · Artifacts panel ·<br/>activity list · header label · thinking level"]
+    PLAN["plan decisions + plan-mode done"] --> SIDECAR["PUT /api/chat/session<br/>plan presentations.json sidecar"]
+    SIDECAR --> HY["hydratePlanPresentationMessages<br/>on load/resume"]
+    HY --> CARD["tool-PlanWrite card state"]
 ```
 
-- **`presentation` frames** ride the same ring buffer and SSE channel as everything else (see [Streaming chat](features--streaming-chat)). The reducer in `web/app/src/lib/pi/chat-stream-state.ts` applies a frame only when its `revision` is strictly greater than the snapshot's, so replays and out-of-order deliveries are no-ops. `usePiChat` also applies out-of-turn `presentation` pushes from the SSE channel while idle.
-- **`done` frames** get the authoritative final state: `handleChatPost` decorates every non-reset terminal frame with `bridge.getPresentation(sessionId)` before writing it, and the same decoration applies to the transcript-fallback `done` and the synthetic session-command `done`. The reducer keeps whichever of the streamed or terminal presentation has the higher revision.
-- **Session endpoints** (`GET /api/chat/session`, `chat-new.ts`, `chat-resume.ts`) return the current presentation (defaulting to the empty value in the response schema), and `chat-session.ts` additionally returns `planPresentations` from the plan sidecar store.
+## Key modules
 
-The bridge persists on every emitted change: `#persistPresentation` serializes writes per session behind a promise chain with a generation guard (so out-of-order events never persist stale revisions), validates with `PrimeAgentSessionPresentationSchema.parse`, writes to a temp file, and atomically renames to `session-artifacts/<sessionId>/presentation.json` beside the transcript directory. Load uses `safeParse`; corrupt or missing files fall back to reconstruction. Write failures dispatch a one-time warning `state` frame and never block the transcript.
-
-### Cold hydration
-
-When a session registers (create, resume, or daemon recovery), `initialPresentationForSession` in `web/server/src/prime-bridge.ts` seeds the mapper state:
-
-1. If `loadManagedPrimePresentation` returns a valid persisted file, that becomes the base as-is (`if (base) return base`).
-2. Otherwise the initial engine messages are scanned: every persisted `bashExecution` transcript message becomes a `userBash` entry (status derived from `cancelled`/`exitCode`/`errorMessage` by `persistedBashStatus`) plus a matching `bash` artifact, with deterministic `persisted-bash:` seeded run ids.
-3. `sessionName`, `thinkingLevel`, `serviceTier` come from the connection state cache.
-
-This is why bash history shows up in the Artifacts panel for sessions that predate the presentation store, while refinements and RLM trees (which live only in the persisted file) do not.
-
-### Reasoning summary in the transcript
-
-Reasoning frames are capability-gated: the `start` frame advertises `adapterCapabilities` (`FLEET_ADAPTER_CAPABILITIES` with feature `reasoning-summary-v1`), and the reducer stores the presentation as a synthetic `tool-FleetReasoning` part on the assistant message (`upsertAssistantReasoningPresentation` in `web/app/src/lib/pi/chat-message-helpers.ts`, toolCallId `${messageId}-reasoning`) only when the capability was seen. The Fleet chat filters `tool-FleetReasoning` (and `tool-Thinking`) out of transcript rendering and instead derives `reasoningPresentationFromMessages` — the last such part across messages — for `FleetReasoningPanel` (`web/design/src/components/elements/fleet-reasoning-panel.tsx`). The panel is a safety adapter: it projects only `id`/`title`/`body` from the controlled steps, clamps `visibleSteps`, renders nothing once settled with zero steps, and accepts a `streamingOverride` so live turn state corrects parts reconciled before the trailing `streaming: false` frame arrives. On `done`, `carryForwardReasoningPresentation` preserves an already-streamed reasoning part when the final message body lacks one.
-
-### Activity and insights surfaces
-
-`buildActivityItems` in `web/design/src/components/fleet-pi/chat/fleet-pi-agent-chat.tsx` merges presentation-driven items with transcript-derived ones into the collapsible activity trace under a streaming turn: presentation entries (user bash, RLM children with live activity, refinements, recap) come first, then tool artifacts from `artifactRuns` with an `onOpenArtifact` jump action. `SessionInsightsPanel` (`web/design/src/components/fleet-pi/pi/session-insights-panel.tsx`) computes `deriveSessionInsights` from the presentation, messages, and queue: run status, activity label, queued steering/follow-up counts, message and artifact totals, bash command and IPython cell counts, per-status RLM child tallies, refinement success/failure counts, goal detail (objective, elapsed, token usage and budget, continuations), and the session label.
-
-### Plan presentations
-
-Plan mode has a second, browser-initiated persistence path layered on top of the transcript. It is not part of `PrimeAgentSessionPresentation`; it lives in `ChatPlanPresentation` sidecar records.
-
-1. A turn sent with `mode: "plan"` ends with a `done` frame. In `handleStreamEvent` (`web/app/src/lib/pi/use-pi-chat-messaging.ts`) the client parses the final assistant text with `extractTodoItems` (`plan-parser.ts`: a `Plan:` header with numbered steps, or a bare numbered checklist of at least two steps when no header is present), builds `PlanModeState`, marks it `pendingDecision`, and binds the decision card to a synthetic toolCallId `plan-mode-decision-<assistantMessageId>`.
-2. If parsing produced a plan, the part is injected into the message (`createPlanToolPart` → `tool-PlanWrite`) and persisted with `client.upsertPlanPresentation` (`PUT /api/chat/session`, `handleChatPlanPresentationPut`). Persistence runs even when the streaming session is not the visible one.
-3. The server handler resolves the canonical `assistantMessageId` the same way OpenUI artifacts do: exact transcript match, then existing sidecar matched on stored id or `clientMessageId` (streamed ids are run-scoped and never equal hydrated ids), then the last assistant message on the first write only. Records are stored in `session-plan-presentations/<sessionId>/presentations.json` (`managed-plan-presentations.ts`).
-4. Execute/Stay/Refine buttons submit a plan-decision answer. `submitQuestionAnswer` intercepts `isPlanDecisionToolCall` ids client-side (no `POST /api/chat/question`): `resolvePlanDecisionMessages` flips the part's presentation (`mode`, `executing`, `pendingDecision`), the updated record is re-upserted, and the decision becomes a follow-up turn — `execute` sends "Execute the approved plan." with `planAction: "execute"`, `refine` (optionally with instructions) sends with `planAction: "refine"`. During the execution run, `updatePlanExecutionProgress` marks `[DONE:n]` steps from assistant text and clears `executing` when all steps complete; after the run settles, the persisted executing state is dropped so reloads do not show a stale in-flight card.
-5. Hydration on reload: `GET /api/chat/session` returns `planPresentations`, and `hydratePlanPresentationMessages` (`plan-presentation.ts`) re-injects a `tool-PlanWrite` part into each matching assistant message.
-
-Sidecar lifecycle guards: forking/duplicating a session rewrites each record's `${sessionId}-mN` positional id for the fork and drops records past the slice (`copyManagedPlanPresentationsForFork`); compaction invalidates the whole sidecar (`deleteManagedPlanPresentationsForSession` on `compaction_end` in the bridge) because the rewrite shifts the positional message ids the records key on.
-
-The plan card renders through `PlanTool` (`web/design/src/components/agents/tools/plan-tool.tsx`); when a `tool-PlanWrite` part carries `pendingDecision`, the BEUI normalizer deliberately yields the fallback chain so the decision controls stay visible, and executing plans render as `FleetAgentPlan` via `fleetAgentPlanPresentation`. `ChatMode` (`agent | plan | harness`) and `ChatPlanAction` (`execute | refine`) also feed `resolveOpenUIPromptMode` on the server, choosing the OpenUI prompt section per mode ([OpenUI artifacts](features--openui-artifacts)).
-
-## Key source files
-
-| File | Role |
+| Module | What it does |
 | --- | --- |
-| `web/protocol/src/chat-protocol.ts` | Presentation types, `ChatReasoningPresentation`, `ChatPlanPresentation`/`ChatPlanState`, `ChatMode`/`ChatPlanAction`, `FLEET_ADAPTER_CAPABILITIES`. |
-| `web/server/src/event-mapper.ts` | `emitPresentation`, event-to-presentation mapping, `computeRlmExecutionTree`, sanitizers, `reasoningFrame`. |
-| `web/server/src/prime-agent-presentation.ts` | `stablePresentationId`, `upsertArtifact`, atomic `presentation.json` load/write. |
-| `web/server/src/prime-bridge.ts` | `initialPresentationForSession` cold hydration, `getPresentation`, `upsertPresentationArtifact`, serialized persistence, sidecar invalidation on compaction, fork copy. |
-| `web/server/src/managed-plan-presentations.ts` | Plan sidecar store: load/upsert/delete/fork-copy. |
-| `web/server/src/handlers/chat.ts` | Done-frame presentation decoration, session-command synthetic done. |
-| `web/server/src/handlers/chat-plan-presentation.ts` | `PUT /api/chat/session` plan-presentation upsert with id resolution. |
-| `web/server/src/handlers/chat-session.ts` | `GET /api/chat/session` returning messages, plan presentations, presentation. |
-| `web/app/src/lib/pi/chat-stream-state.ts` | Revision-gated `presentation` frame and done-frame presentation merge. |
-| `web/app/src/lib/pi/use-pi-chat.ts` | SSE out-of-turn presentation sync, plan-decision interception, presentation reset on delete. |
-| `web/app/src/lib/pi/plan-state.ts` | `PlanModeState` machine: `applyPlanModeSelection`, `createPlanToolPart`, `resolvePlanDecision`, `PLAN_DECISION_TOOL_PREFIX`. |
-| `web/app/src/lib/pi/plan-parser.ts` | `extractTodoItems`, `extractDoneSteps`, `markCompletedSteps`. |
-| `web/app/src/lib/pi/plan-presentation.ts` | `hydratePlanPresentationMessages`, `planPresentationForToolCall`. |
-| `web/design/src/components/fleet-pi/pi/session-insights-panel.tsx` | `deriveSessionInsights` and the insights panel. |
-| `web/design/src/components/elements/fleet-reasoning-panel.tsx` | Controlled reasoning summary panel. |
-| `web/design/src/components/fleet-pi/chat/fleet-pi-agent-chat.tsx` | `buildActivityItems`, reasoning presentation derivation. |
-| `web/design/src/components/agents/tools/plan-tool.tsx` | Plan card with Execute/Stay/Refine. |
+| `web/protocol/src/chat-protocol.ts` | `PrimeAgentSessionPresentation` and the artifact/goal/RLM/refinement types; Zod schema in `chat-protocol.zod.ts`. |
+| `web/server/src/event-mapper.ts` | All presentation mutation: user bash, RLM tree, goal, recap, refinements, session metadata; `emitPresentation` revision bumps. |
+| `web/server/src/prime-agent-presentation.ts` | Empty-presentation factory, deterministic `stablePresentationId`, `upsertArtifact`, atomic load/write of `presentation.json`. |
+| `web/server/src/prime-bridge.ts` | Persistence orchestration (`#persistPresentation` with generations), `getPresentation`, `upsertPresentationArtifact`, presentation attachment to `done` frames. |
+| `web/server/src/managed-plan-presentations.ts` | Plan-presentation sidecar: load/upsert keyed by assistant message id, fork copying with id rewriting, compaction invalidation. |
+| `web/server/src/handlers/chat-plan-presentation.ts` | `PUT /api/chat/session` — associates client-written plan records with canonical message ids. |
+| `web/server/src/handlers/chat-openui-artifact.ts` | `PUT /api/chat/artifacts` — validates and stores OpenUI HTML artifacts as presentation artifacts. |
+| `web/app/src/lib/pi/chat-stream-state.ts` | Client revision gating in `applyChatStreamEvent`. |
+| `web/app/src/lib/pi/use-pi-chat.ts` | SSE presentation handler with the same revision gate; presentation hydration on load/resume/new session. |
+| `web/app/src/lib/pi/plan-presentation.ts` | `hydratePlanPresentationMessages` and `planPresentationForToolCall` bridging plan cards to the sidecar. |
+| `web/app/src/lib/pi/use-chat-workspace-data.ts` | Derives `artifactRuns`, applies `presentation.thinkingLevel`, feeds presentation into panels and header. |
+| `web/design/src/components/product/fleet-pi/pi/session-insights-panel.tsx` | Insights rendering from presentation (goal, counts, recap). |
+| `web/design/src/components/product/fleet-pi/pi/prime-agent-artifacts.ts` | `derivePrimeAgentArtifactRuns` merge and `primeAgentArtifactDiff` extraction for the Artifacts panel. |
+| `web/design/src/components/product/fleet-pi/chat/fleet-pi-agent-chat.tsx` | Presentation-driven activity items (running bash, RLM children, goal) and artifact open-actions. |
 
-## Edge cases and gaps
+## Configuration and extension points
 
-- Revision gating is per browser snapshot: a client that missed a `presentation` frame (e.g. during a POST-owned turn, when SSE is ignored except for `presentation` and `connected`) still converges because the next `done` frame or session load carries the full object. There is no incremental/patch form; every frame is a whole snapshot.
-- The empty-presentation default (`revision: 0`, four empty arrays) is returned for unknown sessions by `getPresentation`, so a request with a stale session id gets a valid but empty object rather than an error.
-- Cold hydration only rebuilds `userBash`; refinements, RLM trees, goals, and artifact kinds other than bash exist after restart only if `presentation.json` survived. Deleting that file silently downgrades a session to transcript-only history.
-- Plan sidecars are invalidated wholesale on compaction even when only early messages shifted; plans from the compacted prefix lose their cards by design rather than risk rebinding to wrong messages.
-- Plan detection is text-pattern based: a plan without a `Plan:` header needs at least two numbered steps to be recognized, and `[DONE:n]` markers must appear verbatim in execution-turn text to advance progress.
-- `plan-mode-decision-*` answers never touch the server dialog registry; if a second tab answers the same synthetic decision, tabs only converge on the next transcript reload.
-- `session_resynced` rebuilds RLM state from the recovery snapshot, but user bash activity accumulated before daemon recovery relies on the persisted presentation file; the snapshot path does not carry bash history.
-- Reasoning presentations are deliberately lossy: only controlled labels and bodies cross the wire, so the panel can never show provider-native thought even if an adapter upgrade exposed it.
+- Ring-buffer/persistence tuning is on `PrimeBridge` options (`ringBufferCapacity`, `dialogTimeoutMs`); the presentation write path can be swapped via the `writePresentation` option (used by tests).
+- New presentation fields: extend the type and Zod schema in `web/protocol`, mutate them in `mapSessionSpecificEvent` (`web/server/src/event-mapper.ts`), and consume them client-side — the revision gate needs no changes.
+- New durable artifacts: call `bridge.upsertPresentationArtifact` from a handler with a `stablePresentationId`-keyed artifact (see `handleChatOpenUIArtifactPut` for the idempotent-retry pattern), or emit `upsertArtifact` inside the mapper for engine-driven ones.
+- Compaction behavior: plan records are dropped on `compaction_end` in the bridge's subscription (`web/server/src/prime-bridge.ts`); any other positional-id sidecar added later needs the same invalidation.
+- The `never`-check on `AgentSessionEvent` in the mapper's default branch keeps new engine events from being silently ignored at compile time.
 
-## Related pages
+## Integration with the rest of the system
 
-- [Session presentation primitive](primitives--session-presentation) — the type contract in detail.
-- [Streaming chat](features--streaming-chat) — the ring buffer and SSE channel that carry `presentation` frames.
-- [Tool cards](features--tool-cards) — tool parts that feed `artifactRuns` and plan-decision interception.
-- [OpenUI artifacts](features--openui-artifacts) — the `openui-html` artifact kind and its upsert endpoint.
-- [Slash commands](features--slash-commands) — `/refine`, `/goal`, and other commands that mutate the presentation.
-- [Event mapper](packages--web-server--event-mapper) — full mapping reference.
+The `presentation` frame is part of the [chat stream event](primitives--chat-stream-event) contract, and the presentation model itself is documented as the [session presentation primitive](primitives--session-presentation). Delivery rides both channels described in [streaming chat](features--streaming-chat). Artifacts here feed the Artifacts panel and the [OpenUI artifacts](features--openui-artifacts) flow; plan presentations power the plan cards in [tool cards](features--tool-cards) and the `/refine` and `/goal` commands in [slash commands](features--slash-commands). Server-side persistence and dispatch details live in [prime bridge](packages--web-server--prime-bridge) and [event mapper](packages--web-server--event-mapper).

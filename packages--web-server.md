@@ -1,194 +1,129 @@
-# Web server
+# web-server: the HTTP and SSE bridge package
 
-Active contributors: Zachary BENSALEM
+## Active contributors
 
-`@prime-agent/web-server` (`web/server`) is the single adapter layer between
-the Fleet web UI and the pinned Prime Agent runtime. It is the only package in
-the repo allowed to import `prime-agent`; `web/app` and `web/design` never do.
-The package exposes plain `Request → Response` handler functions that
-`web/app` mounts under its TanStack Start `/api` routes, plus the
-`PrimeBridge` session coordinator those handlers delegate to.
+- Zachary BENSALEM
 
 ## Purpose
 
-- Translate the browser's HTTP surface (NDJSON turn stream + SSE replay) into
-  calls on the upstream `AgentConnection` seam, and back into
-  `ChatStreamEvent` wire frames.
-- Own all runtime integration with the pinned `prime-agent` package: daemon
-  probing/spawning, session attach/resume/fork, provider auth and settings,
-  slash-command parity.
-- Keep Fleet-only concerns out of the engine: session presentation sidecars,
-  project registry, pending dialogs, ring buffers, managed attachments, OpenUI
-  prompt state.
+`@prime-agent/web-server` is the private workspace package that turns HTTP requests from the browser into operations on the upstream Prime Agent engine, and turns engine events back into the [chat protocol](packages--web-protocol) frames the browser understands. It is the only place in the Fleet workspace allowed to import `prime-agent` and the pinned `@earendil-works/pi-agent-core` / `@earendil-works/pi-ai` tarballs; browser code (`web/app`, `web/design`) talks HTTP only.
 
-The wire contract itself lives in [web-protocol](packages--web-protocol)
-(`@prime-agent/web-protocol`); endpoint semantics are documented in the
-[web API reference](api--web-api).
+The package is not a standalone HTTP server. It exports pure handler functions (`Request => Promise<Response>`) plus the [PrimeBridge](packages--web-server--prime-bridge) coordinator, and `web/app` mounts them as TanStack Start server routes under `web/app/src/routes/api/` (dev: `vite dev --port 3000`; release: client build + esbuild-bundled server via `packages/fleet-prime/scripts/build-web-release.mjs`). Engine sessions never run in the web process: every session is a worker owned by the shared Prime daemon, spawned and attached through [daemon-runtime](packages--web-server--daemon-runtime).
 
 ## Directory layout
 
-```text
-web/server/
-├── package.json            # deps: prime-agent + pi-agent-core + pi-ai tarballs (pinned), web-protocol, zod
-└── src/
-    ├── index.ts            # public exports: all handlers, PrimeBridge, getPrimeConfig, getBridge
-    ├── prime-bridge.ts     # PrimeBridge: session registry + event dispatch (see prime-bridge.md)
-    ├── event-mapper.ts     # pure AgentConnectionEvent → ChatStreamEvent mapping (see event-mapper.md)
-    ├── daemon-runtime.ts   # daemon probe/spawn/attach + connection factory (see daemon-runtime.md)
-    ├── singleton.ts        # globalThis-pinned getBridge() + test seams
-    ├── prime-config.ts     # globalThis-pinned PrimeConfig: AuthStorage, ModelRegistry, SettingsManager, ProjectRegistry
-    ├── wrap-api-handler.ts # wrapApiHandler + safeErrorMessage (redacts local paths from API errors)
-    ├── pending-dialogs.ts  # PendingDialogRegistry (confirm/select/input/questions, 60s timeout)
-    ├── ring-buffer.ts      # seq-numbered frame buffer (capacity 500) for SSE replay
-    ├── sse-replay.ts       # replay filtering for first-time SSE clients + legacy frame unwrap
-    ├── session-list.ts     # normalizeSessionListRow across SessionInfo/SessionSummary shapes
-    ├── session-commands.ts # /compact /refine /goal /autonomous parsing + result text
-    ├── project-registry.ts # fleet-projects.json, session assignments, directory tokens
-    ├── project-request.ts  # ?projectId= → canonical cwd resolution
-    ├── prime-agent-presentation.ts      # presentation.json load/write, stablePresentationId, upsertArtifact
-    ├── managed-plan-presentations.ts    # plan presentation sidecar (session-plan-presentations/)
-    ├── managed-attachments.ts           # session-attachments/ store, 25 MiB/file + 100 MiB/turn caps
-    ├── custom-provider-store.ts         # models.json read/upsert for custom + OCC providers
-    ├── prime-provider-env-map.ts        # builtin provider → env var hint mirror
-    ├── workspace-root.ts                # repo-root resolution (PRIME_AGENT_WORKSPACE_ROOT or nearest .git)
-    ├── workspace-paths.ts               # path containment for workspace reads
-    ├── workspace-tree.ts / workspace-file.ts / workspace-browse.ts
-    ├── connection-runtime.ts            # test shim: AgentSessionRuntime host for a live AgentSession
-    ├── in-process-test-connection.ts    # explicit test-only InProcessAgentConnection factory
-    ├── handlers/                        # 26 handler modules (see http-handlers.md)
-    └── __tests__/                       # 25 vitest suites
-```
+Full paths under `web/server/src/`:
+
+- `index.ts` — public barrel: all handler exports, `PrimeBridge`, `PrimeConfig`, and the bridge singleton accessors.
+- `prime-bridge.ts` — `PrimeBridge`, the central session coordinator (sessions, streaming dispatch, dialogs, forks, presentation sidecars).
+- `daemon-runtime.ts` — daemon spawn/probe/attach, `createDaemonWebAgentConnection`, session catalog calls.
+- `event-mapper.ts` — pure translation from daemon `AgentConnectionEvent` to `ChatStreamEvent`.
+- `singleton.ts` — `getBridge()` / `setBridgeForTests()` / `resetBridgeForTests()`.
+- `prime-config.ts` — `getPrimeConfig()`: process-wide `AuthStorage`, `ModelRegistry`, `SettingsManager`, `ProjectRegistry`.
+- `connection-runtime.ts` — `AgentSessionRuntime` shim for in-process connections.
+- `in-process-test-connection.ts` — explicit test-only connection factory (`createInProcessTestAgentConnection`).
+- `wrap-api-handler.ts` — `wrapApiHandler`, `chatErrorEnvelope`, `safeErrorMessage`: one error envelope for every route.
+- `ring-buffer.ts` — `RingBuffer`: per-session replay storage for SSE.
+- `sse-replay.ts` — replay filtering (`shouldReplaySseEvent`, `normalizeSseReplayEvent`).
+- `pending-dialogs.ts` — `PendingDialogRegistry`: dialog promises decoupled from SSE connection lifetimes.
+- `session-commands.ts` — backend slash-command parsing (`/compact`, `/refine`, `/goal`, `/autonomous`).
+- `session-list.ts` — `normalizeSessionListRow`: normalize `SessionInfo`/`SessionSummary` rows across an HMR boundary.
+- `project-registry.ts` — `ProjectRegistry` persisted at `~/.prime/agent/fleet-projects.json` (projects, session-to-project assignments, directory tokens).
+- `project-request.ts` — `cwdForRequest`/`projectIdFromRequest`: resolve a request's project to a server-owned cwd.
+- `prime-agent-presentation.ts` — `PrimeAgentSessionPresentation` persistence (`session-artifacts/<session>/presentation.json`), `stablePresentationId`, `upsertArtifact`.
+- `managed-attachments.ts` — per-session attachment storage under `session-attachments/` with validation limits.
+- `managed-plan-presentations.ts` — per-session plan presentation sidecars (`session-plan-presentations/`) and fork copying.
+- `custom-provider-store.ts` — read/write of custom providers in `~/.prime/agent/models.json`.
+- `prime-provider-env-map.ts` — mirrored env-var names for builtin provider credential fields.
+- `workspace-root.ts` / `workspace-paths.ts` / `workspace-tree.ts` / `workspace-file.ts` / `workspace-browse.ts` — workspace root resolution, path containment, tree/file reads, directory browsing.
+- `handlers/` — the 26 HTTP handler modules (see [HTTP handlers](packages--web-server--http-handlers)).
 
 ## Key abstractions
 
-| Name | File path | Description |
-| --- | --- | --- |
-| `PrimeBridge` | `web/server/src/prime-bridge.ts` | Session registry, frame dispatch, dialog wiring, kernel gate, presentation persistence |
-| `BridgeSession` | `web/server/src/prime-bridge.ts` | Per-session record: connection, mapper state, UI context, OpenUI prompt state |
-| `getBridge()` | `web/server/src/singleton.ts` | `globalThis`-pinned singleton so Vite SSR HMR restarts do not drop live sessions |
-| `getPrimeConfig()` | `web/server/src/prime-config.ts` | Process-wide config seam: auth, models, settings, resource loaders, project registry |
-| `mapAgentConnectionEvent` | `web/server/src/event-mapper.ts` | Pure mapper from `AgentConnectionEvent` to zero-or-more `ChatStreamEvent` frames |
-| `createDaemonWebAgentConnection` | `web/server/src/daemon-runtime.ts` | Production connection factory over the shared Prime daemon |
-| `PendingDialogRegistry` | `web/server/src/pending-dialogs.ts` | Dialog promises decoupled from any SSE connection lifetime |
-| `RingBuffer` | `web/server/src/ring-buffer.ts` | Seq-numbered frame buffer backing `Last-Event-ID` replay |
-| `ProjectRegistry` | `web/server/src/project-registry.ts` | Multi-project store (`fleet-projects.json`) with session assignment and browse tokens |
-| `wrapApiHandler` | `web/server/src/wrap-api-handler.ts` | Error-to-JSON wrapper; `safeErrorMessage` redacts local filesystem paths |
-
-Detailed pages: [PrimeBridge](packages--web-server--prime-bridge), [event mapper](packages--web-server--event-mapper),
-[daemon runtime](packages--web-server--daemon-runtime), [HTTP handlers](packages--web-server--http-handlers).
+- `PrimeBridge` — the one stateful object per process; see [prime-bridge](packages--web-server--prime-bridge).
+- `BridgeSession` — one live session: `connection` (`AgentConnection`), `projectId`, `cwd`, `sessionPath`, cached `isStreaming`, `mapperState`, `uiContext`.
+- `WebAgentConnection` / `WebAgentConnectionFactory` — the daemon-backed connection seam created by `createDaemonWebAgentConnection`.
+- `AgentConnection` / `DaemonAgentConnection` — upstream engine seam imported from `prime-agent`; the bridge is a headless client of it.
+- `EventMapperState` / `mapAgentConnectionEvent` — the per-session event translator; see [event-mapper](packages--web-server--event-mapper).
+- `RingBuffer` / `replaySince` — SSE replay memory; see [streaming chat](features--streaming-chat).
+- `PendingDialogRegistry` — pending question/confirm/select/input dialogs keyed by `toolCallId`.
+- `PrimeConfig` — `authStorage`, `modelRegistry`, `settingsFor(cwd)`, `resourceLoaderFor(cwd)`, `projectRegistry`, `setDefaultCwd`, `reloadAuth`.
+- `ProjectRegistry` — projects and session assignments persisted next to the engine state.
+- `wrapApiHandler` — uniform `FleetErrorEnvelope` JSON errors (including `NETWORK_DISCONNECTED` daemon detection).
 
 ## How it works
 
-Every browser request enters through a thin route in `web/app` that forwards
-to one of this package's handler functions. Handlers obtain the singleton
-bridge (or config) and translate to/from the `AgentConnection` seam. The
-daemon remains the sole writer of session transcripts; the bridge is a
-headless client of the connection.
+### Server lifecycle: startup, singleton, shutdown
+
+There is no boot script. The first request lazily builds the singletons, and they are pinned on `globalThis` so Vite's SSR full-module restarts (HMR of any route file) cannot wipe live sessions, open dialog promises, or caches:
+
+- `getBridge()` (`singleton.ts`) constructs `PrimeBridge({ kernelTimeoutMs: 30_000, ringBufferCapacity: 500, dialogTimeoutMs: 60_000 })` once and stores it as `globalThis.__primeBridge`.
+- `getPrimeConfig()` (`prime-config.ts`) constructs `AuthStorage`, `ModelRegistry`, `ProjectRegistry`, and the default `SettingsManager` once, rooted at `resolveDefaultWorkspaceRoot(process.cwd())` — the `PRIME_AGENT_WORKSPACE_ROOT` env override, else the nearest ancestor with a `.git`, else the start dir.
+- The daemon is also lazy: the first session create/list/delete connects (or spawns) the shared daemon, and the startup promise is memoized per socket path.
+
+Shutdown is deliberately passive. The daemon is spawned `detached` with `stdio: "ignore"` and `unref()`, so it — and every resident session worker — outlives the web process. Sessions keep streaming while Fleet restarts; the next process re-attaches by session path. Only explicit session deletion (`deleteSession`) kills a daemon worker. Tests use `resetBridgeForTests` / `setBridgeForTests` / `resetPrimeConfigForTests` instead of process shutdown.
+
+### The HTTP surface
+
+Roughly 30 endpoints under `/api`, mounted by `web/app/src/routes/api/`: chat turns (`POST /api/chat` as an NDJSON stream), SSE (`GET /api/chat/events`), session CRUD, slash commands, models, providers (incl. OAuth), questions, settings, resources, OpenUI artifacts, plan presentations, attachments, projects, and workspace browsing. The full wire contract lives in [web API](api--web-api); handler-by-handler detail in [HTTP handlers](packages--web-server--http-handlers).
+
+### SSE plus ring buffer replay
+
+Every frame the bridge dispatches is appended to a per-session `RingBuffer` (capacity 500, monotonically increasing `seq`). `GET /api/chat/events?sessionId=...` attaches a live listener and replays entries with `seq > Last-Event-ID`. On overflow (the requested cursor fell behind the oldest retained entry) the route emits an `agent_settled` "resync-required" state frame so the client refetches `GET /api/chat/session`. First-time clients (cursor 0) get still-pending `tool-Question` frames only — answered questions are filtered by `shouldReplaySseEvent`. A 15-second `: heartbeat` comment keeps proxies from closing idle streams.
 
 ```mermaid
-sequenceDiagram
-    participant B as Browser (web/app)
-    participant H as Handler (handlers/*.ts)
-    participant Br as PrimeBridge (singleton)
-    participant M as event-mapper
-    participant D as Prime daemon (DaemonAgentConnection)
-
-    B->>H: POST /api/chat {sessionId, message}
-    H->>Br: getSession/resumeSessionById
-    H->>Br: prompt(sessionId, text)
-    Br->>D: connection.promptAndWait
-    D-->>Br: AgentConnectionEvent stream
-    Br->>M: mapAgentConnectionEvent(state, event)
-    M-->>Br: ChatStreamEvent[]
-    Br->>Br: ring buffer push + listener dispatch
-    Br-->>H: frames via addEventListener
-    H-->>B: NDJSON frames (start/delta/tool/done)
-    B->>H: GET /api/chat/events (SSE)
-    H->>Br: replaySince + addEventListener
-    H-->>B: SSE frames with seq ids
+graph TD
+    Browser["Browser web/app"] -->|"fetch /api/*"| Routes["TanStack Start server routes<br/>web/app/src/routes/api"]
+    Routes --> Handlers["handlers/*<br/>web/server"]
+    Handlers --> Bridge["PrimeBridge singleton"]
+    Bridge -->|"create / prompt / steer / abort"| Daemon["Prime daemon process<br/>(pinned prime-agent CLI)"]
+    Daemon -->|"worker events"| Bridge
+    Bridge -->|"mapAgentConnectionEvent"| Frames["ChatStreamEvent frames"]
+    Frames --> RB["RingBuffer per session"]
+    Frames -->|"listeners"| NDJSON["POST /api/chat NDJSON stream"]
+    RB -->|"replaySince"| SSE["GET /api/chat/events SSE"]
+    NDJSON --> Browser
+    SSE --> Browser
 ```
 
-Two singletons are pinned on `globalThis` — the bridge
-(`web/server/src/singleton.ts`) and the prime config
-(`web/server/src/prime-config.ts`) — so Vite SSR full-module restarts during
-HMR do not destroy active sessions, open dialog promises, NDJSON
-subscriptions, or auth caches. In production the modules never reload, making
-the pinning a no-op.
+### Enforcing the only-server-imports-engine boundary
 
-Handler convention: each export is a process-agnostic
-`(request: Request) => Promise<Response>` function wrapped in
-`wrapApiHandler`, which converts thrown errors to JSON
-`{ message }` responses and preserves numeric `status` fields in the 4xx/5xx
-range. `safeErrorMessage` scrubs absolute paths before a message reaches the
-browser. There is no HTTP framework and no React anywhere in the package.
+The boundary is structural, not just a convention in `AGENTS.md`:
 
-### Turn and replay channels
-
-- `POST /api/chat` streams one turn as NDJSON `ChatStreamEvent` frames. The
-  first `start` frame advertises `FLEET_ADAPTER_CAPABILITIES`
-  (`reasoning-summary-v1`); the stream closes on the first terminal `done`
-  or `error` frame. Backend session commands (`/compact`, `/refine`, `/goal`,
-  `/autonomous`) get a synthetic request-scoped `done` frame instead of
-  relaying live frames.
-- `GET /api/chat/events?sessionId=` is the SSE channel for out-of-turn pushes.
-  The POST `start` frame is never ring-buffered, so the SSE `connected` frame
-  re-advertises capabilities. Clients reconnect with `Last-Event-ID`; replay
-  from cursor 0 only re-emits `tool-Question` frames that are still pending.
-  Buffer overflow emits `state: resync-required` so the client refetches
-  `/api/chat/session`.
-
-Browser-side consumption of these frames is covered in
-[streaming chat](features--streaming-chat); daemon protocol
-compatibility in [daemon protocol](api--daemon-protocol).
+- Only `web/server/package.json` and the launcher `packages/fleet-prime/package.json` declare the pinned engine tarballs (`prime-agent`, `@earendil-works/pi-agent-core`, `@earendil-works/pi-ai` at the `PRIME_AGENT_RUNTIME.json` versions, served from Qredence's R2 mirror).
+- `web/app` and `web/design` depend on `@prime-agent/web-server` / `@prime-agent/web-protocol` only; `index.ts` exports handler functions and bridge/config accessors — never engine types beyond what the handlers already re-export as protocol types.
+- Anything engine-specific (daemon protocol, session JSONL, `SessionManager`) is contained here; the browser sees only `ChatStreamEvent` and the fleet contract.
 
 ## Integration points
 
-| Neighbor | Relation |
-| --- | --- |
-| [web app](packages--web-app) | Mounts every handler export as a `/api` route; never imports `prime-agent` itself |
-| [web protocol](packages--web-protocol) | All wire types (`ChatStreamEvent`, `ChatMessage`, `FleetErrorEnvelope`, presentation types) plus zod request schemas |
-| `prime-agent` (pinned tarball) | Engine imports: `AgentConnection`, `DaemonAgentConnection`, `DaemonClient`, `SessionManager`, `AuthStorage`, `ModelRegistry`, `SettingsManager`, `DefaultResourceLoader`, `IpythonKernelProvisioner` |
-| [fleet-prime launcher](packages--fleet-prime) | Packs this bundle into the production release served by `scripts/prime-agent-web-launcher.mjs` |
-| Adapter contract v1 | `web/docs/architecture/fleet-adapter-contract-v1.md` pins the audited baseline, event mapping ledger, and reasoning privacy policy |
-| Runtime pin | `PRIME_AGENT_RUNTIME.json` — the tarball URL and SHA-256 must match this package's dependencies |
-| Filesystem sidecars | `~/.prime/agent/fleet-projects.json`, plus per-session-store `session-artifacts/`, `session-attachments/`, `session-plan-presentations/` directories next to the transcript |
+- [web-app](packages--web-app) — mounts every handler via `createFileRoute("/api/...")({ server: { handlers } })` in `web/app/src/routes/api/`; declares the route-to-path mapping this package deliberately does not.
+- [chat protocol](packages--web-protocol) — `ChatStreamEvent`, `ChatRequestSchema`, `FLEET_ADAPTER_CAPABILITIES`, project/fleet-contract schemas validated with zod on every request.
+- [daemon protocol](api--daemon-protocol) — `DaemonClient` requests (`create`, `list`, `kill`, `delete_saved_session`) and `DaemonAgentConnection.attach` from [daemon-runtime](packages--web-server--daemon-runtime).
+- [streaming chat](features--streaming-chat) — NDJSON turn stream + SSE replay behavior this package implements.
+- [projects and sessions](features--projects-and-sessions) — `ProjectRegistry` and session listing/backing store.
+- [managed kernels](features--managed-kernels) — `IpythonKernelProvisioner` readiness gate (`ensureKernelReady`, surfaced by `GET /api/health`).
+- [fleet-prime](packages--fleet-prime) — bundles this package's source (esbuild) into the released `dist/web` server and ships the daemon CLI entrypoint the runtime resolves.
 
 ## Entry points for modification
 
-- **New endpoint:** add a handler under `web/server/src/handlers/`, export it
-  from `web/server/src/index.ts`, and mount a thin route in `web/app`
-  (see [web app routes](packages--web-app)). Validate request bodies with the
-  zod schemas in web-protocol.
-- **New upstream event:** extend `mapAgentConnectionEvent` /
-  `mapSessionSpecificEvent` in [event-mapper](packages--web-server--event-mapper); the mapper is
-  pure and fully covered by `web/server/src/__tests__/event-mapper.test.ts`.
-- **New presentation field:** add the type and zod schema in web-protocol,
-  emit it through `emitPresentation` in the mapper, and persistence follows
-  automatically via `#persistPresentation` in the bridge.
-- **Runtime upgrade:** update `PRIME_AGENT_RUNTIME.json` and the tarball URLs
-  in `web/server/package.json`, then run `npm run check` and the parity
-  suites (`daemon-runtime.test.ts`, `prime-bridge.test.ts`,
-  `event-mapper.test.ts`, `fleet-contract.test.ts`). Engine behavior changes
-  belong upstream, never patched here.
-- **Test doubles:** bridge tests inject `connectionFactory` /
-  `sessionLister` options or `setBridgeForTests`; the explicit in-process
-  adapter lives in `web/server/src/in-process-test-connection.ts`. Tests use
-  no real provider APIs or keys.
+- New endpoint: add a handler module under `web/server/src/handlers/`, export it from `web/server/src/index.ts`, and mount it in a route file under `web/app/src/routes/api/`. Wrap the body in `wrapApiHandler`.
+- Session behavior changes (forking, prompts, dialogs): start at `web/server/src/prime-bridge.ts`.
+- Event/frame changes: `web/server/src/event-mapper.ts` plus the protocol types in `web/protocol/src/chat-protocol.ts`.
+- Daemon connectivity or startup: `web/server/src/daemon-runtime.ts`; the pinned runtime itself is described in [daemon protocol](api--daemon-protocol).
+- Tests live in `web/server/src/__tests__/` (vitest, deterministic doubles — `setBridgeForTests`, `createInProcessTestAgentConnection`); run from the package root.
 
 ## Key source files
 
-| File | Notes |
+| File | Purpose |
 | --- | --- |
-| `web/server/package.json` | Pinned `prime-agent` 0.8.1 tarball deps, vitest typecheck/test scripts |
-| `web/server/src/index.ts` | Public export surface (handlers + bridge + config) |
-| `web/server/src/prime-bridge.ts` | 1403 lines; see [prime-bridge](packages--web-server--prime-bridge) |
-| `web/server/src/event-mapper.ts` | 1862 lines; see [event-mapper](packages--web-server--event-mapper) |
-| `web/server/src/daemon-runtime.ts` | 415 lines; see [daemon-runtime](packages--web-server--daemon-runtime) |
-| `web/server/src/singleton.ts` | Bridge singleton pinned on `globalThis` |
-| `web/server/src/prime-config.ts` | Process-wide config singletons |
-| `web/server/src/handlers/chat.ts` | NDJSON turn stream; see [http-handlers](packages--web-server--http-handlers) |
-| `web/server/src/handlers/chat-events.ts` | SSE replay endpoint |
-| `web/docs/architecture/fleet-adapter-contract-v1.md` | Audited adapter contract |
-
-See also: [system architecture](overview--architecture),
-[glossary](overview--glossary).
+| `web/server/src/index.ts` | Public barrel: handlers, `PrimeBridge`, config/singleton exports. |
+| `web/server/src/prime-bridge.ts` | Central session coordinator and streaming dispatch. |
+| `web/server/src/daemon-runtime.ts` | Daemon spawn/probe/attach and catalog operations. |
+| `web/server/src/event-mapper.ts` | Daemon events to chat protocol frames. |
+| `web/server/src/singleton.ts` | `getBridge()` globalThis-pinned singleton. |
+| `web/server/src/prime-config.ts` | Process-wide engine configuration surface. |
+| `web/server/src/ring-buffer.ts` | Bounded per-session replay buffer for SSE. |
+| `web/server/src/pending-dialogs.ts` | Dialog registry decoupled from SSE connections. |
+| `web/server/src/wrap-api-handler.ts` | Uniform error envelopes for all routes. |
+| `web/server/src/handlers/` | The 26 HTTP handler modules. |
+| `web/server/package.json` | Package manifest; pins the engine tarballs and declares `vitest`/`typecheck` scripts. |

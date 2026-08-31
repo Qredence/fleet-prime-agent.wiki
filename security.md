@@ -1,182 +1,66 @@
 # Security
 
-Active contributors: kt, Zachary BENSALEM, Sebastian Müller, Seth Karten
+**Active contributors:** Zachary BENSALEM
 
-Fleet Prime is a single-user local tool. Its security model starts from that
-premise: the web UI, adapter server, and agent runtime all run on the user's
-machine under the user's own permissions, bound to loopback, with no
-authentication layer. The protections that exist are containment of the
-model-generated content surface and strict supply-chain pinning, not
-multi-tenant isolation.
+Fleet is a local tool with a local threat model. It has no accounts, no multi-user access, and no TLS — by design, not by omission. This page walks the trust boundaries as built, what protects each hop, and what is deliberately out of scope.
 
 ## Trust boundaries
 
-### No auth by design
-
-`web/app/src/lib/pi/chat-fetch.ts` states it directly:
-
-```ts
-// v1 (Fleet Prime web): no auth — local tool bound to 127.0.0.1.
-function getChatAuthBearerToken(): string | null {
-	return null;
-}
+```mermaid
+graph LR
+    B["Browser tab<br/>(localhost)"] -- "HTTP: NDJSON POST + SSE" --> S["Local web server<br/>web/server handlers"]
+    S -- "daemon socket<br/>$TMPDIR/prime-agent-&lt;UID&gt;/daemon.sock" --> D["Prime Agent daemon<br/>(pinned engine 0.8.1)"]
+    D -- "spawned workers" --> W["Agent sessions<br/>+ managed IPython kernel"]
+    W -- "runs as your user" --> F["Local filesystem,<br/>shell, network"]
 ```
 
-There are no users, sessions tokens, or cookies. Any process that can reach
-127.0.0.1 on the listening port has full access to the agent, including tool
-execution. This is acceptable only because the server never leaves loopback
-(see below). `web/app/ARCHITECTURE.md` lists this as an explicit gap:
-"No multi-user auth (binds to `127.0.0.1`, no tokens)."
+The boundary between the browser and the server is the loopback interface plus the validations below. Everything from the server outward is the agent acting with **your** user permissions. `SECURITY.md` states the scope plainly: worker and kernel processes improve lifecycle isolation and recovery; **they are not a security sandbox**. Model-generated Python and project commands run as you, so review changes and use trusted repositories, instructions, skills, and extensions only. Vulnerabilities go through GitHub private vulnerability reporting (see `SECURITY.md` for the process).
 
-### Loopback enforcement
+## Loopback binding
 
-The production launcher `scripts/prime-agent-web-launcher.mjs` enforces
-loopback at three levels:
+The launcher (`scripts/prime-agent-web-launcher.mjs`) enforces local-only access twice:
 
-| Check | Behavior |
-| --- | --- |
-| `--host` argument | `isLoopbackHostname` accepts only `127.0.0.1`, `localhost`, `::1`; anything else is a fatal startup error ("Fleet Prime accepts loopback hosts only") |
-| `Host` header | Every request's Host header is parsed and must be a loopback hostname, or the request gets `403 Loopback requests only` (DNS-rebinding defense) |
-| `Origin` header | When present, the Origin hostname must also be loopback, else 403 |
+- **Bind time:** the default host is `127.0.0.1`, and `--host` accepts only `127.0.0.1`, `localhost`, or `::1`; any other value aborts startup before a socket is opened.
+- **Request time:** every request is checked against the `Host` header (and the `Origin` header when present) against the same loopback set; anything else gets `403 Loopback requests only`.
 
-The dev server is bound the same way: `web/app/vite.config.ts` sets
-`server.host: "127.0.0.1"` and restricts `server.fs.allow` to `web/app`, the
-`web/` directory, and the repo-root `packages/` directory — so Vite will not
-serve files outside the workspace tree.
+There is no auth, no TLS, and no multi-user support on this surface. On a single-user machine the loopback is the access control; anyone who can reach the port is already running code as your user. The [deployment model](deployment) is one process on one machine — there is no hosted variant where these controls would need to become stronger.
 
-### Code execution is not sandboxed
+## Workspace path containment
 
-From `README.md` and `SECURITY.md`:
+File reads through the web API are contained to the workspace root:
 
-> Fleet Prime executes model-generated Python and project commands with your
-> user permissions. Worker and kernel processes improve lifecycle isolation
-> and recovery; they are not a security sandbox.
+- `web/server/src/workspace-paths.ts` canonicalizes the root with `realpathSync` first (so macOS `/var` → `/private/var` style symlink roots behave), resolves the requested path relative to it, rejects absolute escapes and `..` traversal, then **realpaths the resolved candidate and re-checks containment** so a symlink pointing outside the root is refused (`resolveContainedWorkspacePath` returns `undefined` → 403). This mirrors the engine's own `canonicalizePath` algorithm, kept local because it is not on the package's public surface.
+- `web/server/src/workspace-file.ts` caps file reads at `WORKSPACE_FILE_MAX_BYTES` = 1 MiB (larger files return a `too-large` status instead of content) and sniffs the first 8 KiB for NUL bytes, returning binary files as `unsupported` with empty content rather than dumping bytes into the UI.
+- The launcher's static file serving has the same escape check on the client directory (`resolveStaticPath` rejects any path resolving outside `clientRoot`).
+- The workspace root itself is fixed at startup: `POST /api/workspace/root` is a deliberate 405 stub ("The workspace root is fixed when Fleet starts"), so there is no API that re-points file access at an arbitrary directory.
 
-The IPython kernel and shell tool run as the user with full filesystem and
-network access. The mitigations are procedural: review changes, use trusted
-repositories/instructions/skills/extensions only. Do not point Fleet Prime
-at untrusted content and let it run autonomously.
+## Artifact sandboxing
 
-## OpenUI artifact sandbox
+OpenUI HTML artifacts (model-generated UI documents) get **dual validation** and an **opaque-origin sandbox**:
 
-Model-generated HTML artifacts are the one place hostile markup could reach
-the browser directly. `web/protocol/src/openui-artifact.ts`
-(`validateAndNormalizeOpenUIHtmlArtifact`) validates and normalizes every
-document before it is rendered in an allow-scripts, opaque-origin iframe.
-
-### Injected CSP
-
-Every accepted document gets a canonical CSP meta tag injected into `<head>`
-(documents lacking html/head structure are wrapped in a full document shell):
-
-```
-default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline';
-img-src data:; font-src 'none'; connect-src 'none'; frame-src 'none';
-object-src 'none'; base-uri 'none'; form-action 'none'; media-src data:;
-navigate-to 'none';
-```
-
-The scanner is hand-rolled linear-time HTML/CSS scanning, not regex over the
-raw document (a previous quadratic-regex version was replaced after CodeQL
-ReDoS findings; see `extractCssUrlValues`).
-
-### Rejection rules
-
-| Rule | Mechanism |
-| --- | --- |
-| Forbidden elements | `link`, `iframe`, `object`, `embed`, `base`, `form`, `portal`, `frameset` rejected outright |
-| Meta tags | `<meta http-equiv=refresh>` rejected; any `<meta>` referencing `content-security-policy` that is not the exact canonical CSP tag rejected |
-| Event handlers | Any `on*` attribute (`onclick`, `onerror`, …) rejected |
-| External scripts | `<script src=…>` rejected (inline scripts are allowed by design, inside the sandboxed iframe) |
-| CSS exfiltration | `@import` rejected; all `url(...)` values must pass the safe-URL check |
-| Resource attributes | `src`, `href`, `action`, `formaction`, `poster`, `cite`, `background`, `xlink:href` values must pass the safe-URL check |
-| Unsafe schemes | `javascript:`, `vbscript:`, `file:`, `blob:`, `filesystem:`, `about:`, `data:text/html`, `data:application/javascript` blocked |
-| Data URLs | Only `data:image/{gif,jpeg,jpg,png,webp,svg+xml};` and `data:audio|video/` allowed, plus `#` fragment links |
-| Network APIs | `fetch(`, `XMLHttpRequest(`, `WebSocket(`, `EventSource(`, `sendBeacon(`, `showModalDialog(`, `window.open(`, and navigation/location assignments rejected |
-| Downloads/popups | `download` and `target` attributes rejected |
-| Size cap | Document and normalized document each capped at 1 MiB (`MAX_OPENUI_HTML_ARTIFACT_BYTES = 1_048_576`); title capped at 240 bytes |
-
-## Attachment limits
-
-`web/protocol/src/fleet-contract.ts` caps uploads at
-`MAX_ATTACHMENT_BYTES = 25 MiB` per file and
-`MAX_TURN_ATTACHMENT_BYTES = 100 MiB` per turn. The zod schemas enforce the
-per-file cap on both the upload metadata and the chat attachment union, and
-`web/server/src/workspace-file.ts` refuses to preview files over 1 MiB
-(returning a `too-large` status) or binary files (`unsupported` status).
-
-## Path exposure policy
-
-The browser never sees raw filesystem paths:
-
-- **Opaque project IDs.** `web/server/src/project-registry.ts` issues
-  `crypto.randomUUID()` project IDs; `web/protocol/src/fleet-contract.ts`
-  documents `ProjectIdSchema` as "Opaque server-owned project identifier. The
-  browser must never infer a path from it." Projects surface only a
-  `pathLabel` produced by `safePathLabel`, which collapses the home directory
-  to `~` and truncates deep paths to `…/<last-two-segments>`.
-- **Directory tokens.** Directory browsing returns random
-  `directoryToken`/`parentToken` values with a 10-minute TTL
-  (`TOKEN_TTL_MS`) instead of paths; expired tokens are rejected. Browse
-  results are capped at 200 entries and skip dotfiles.
-- **Workspace containment.** `web/server/src/workspace-file.ts` resolves
-  every requested path through `resolveContainedWorkspacePath` and returns
-  403 "Path is outside the workspace root" for escapes; the protocol's
-  `WorkspaceRelativePathSchema` rejects absolute paths, NUL bytes, and `..`
-  segments at the schema layer. The launcher's static file server
-  (`scripts/prime-agent-web-launcher.mjs`) similarly refuses resolved paths
-  outside `dist/web/client/`.
-- **Atomic writes.** The project registry and models.json are written via
-  temp-file-then-rename, so a crash cannot leave a half-written registry.
-
-## Secrets handling
-
-Provider credentials live in `~/.prime/agent/auth.json` (`AuthStorage`).
-`web/server/src/custom-provider-store.ts` records only the **env-var name**
-of a key in `models.json` (`apiKey` holds names like
-`OPENAI_CHAT_COMPLETIONS_API_KEY` or `CUSTOM_<PROVIDER>_API_KEY`); the
-comment is explicit: "Stored as the env-var reference name; the secret itself
-lives in auth.json." Custom-provider discovery
-(`isDiscoverableEntry`) only probes `http:`/`https:` base URLs, so key
-material is never sent to non-HTTP endpoints. `web/server/src/prime-config.ts`
-notes that config singletons are pinned on `globalThis` partly so Vite HMR
-restarts do not re-read sensitive files mid-request.
-
-## Reasoning privacy
-
-Adapter contract v1 (`web/docs/architecture/fleet-adapter-contract-v1.md`)
-makes raw model reasoning a privacy surface: raw `thinking_delta` is never
-forwarded to the browser, stored in transcript parts, promoted to assistant
-text, copied, or exported. The server advertises the `reasoning-summary-v1`
-capability and emits only a controlled summary vocabulary (Preparing run,
-Reviewing workspace context, Planning next step, …) that is structurally
-unable to contain raw thought text. See
-[OpenUI artifacts](features--openui-artifacts) and
-[packages/web-server](packages--web-server--event-mapper).
+- **Server side**, `web/server/src/handlers/chat-openui-artifact.ts` runs every submitted artifact through `validateAndNormalizeOpenUIHtmlArtifact` in `web/protocol/src/openui-artifact.ts` before persisting it. **Client side**, `web/design/src/components/openui/html-artifact.tsx` re-runs the same function before rendering, so a document that was tampered with or stored by an older version still cannot render unsanitized.
+- The validator is a linear-time scanner (a previous regex version backtracked quadratically — fixed in commit 943710ad3) that rejects: forbidden elements (`link`, `iframe`, `object`, `embed`, `base`, `form`, `portal`, `frameset`), custom `<meta http-equiv=refresh>` or any CSP meta other than the canonical one, inline event-handler attributes, external `<script src>`, CSS `@import`/unsafe `url(...)`, unsafe resource URL schemes (`javascript:`, `data:text/html`, etc.), network APIs (`fetch`, `XMLHttpRequest`, `WebSocket`, `EventSource`, `sendBeacon`, `window.open`, location assignment), and `download`/`target` attributes. Documents are capped at 1 MiB (413) and titles at 240 bytes.
+- The validator **injects a canonical CSP** (`default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; frame-src 'none'; …`) into the document head unless the exact canonical meta is already present, and refuses any other CSP.
+- At render time the document is placed in `<iframe sandbox="allow-scripts" srcDoc=… referrerPolicy="no-referrer">`: scripts may run in an opaque origin with no same-origin access to the app, no network (`connect-src 'none'`), and no top-level navigation.
 
 ## Supply chain
 
-| Control | Mechanism |
-| --- | --- |
-| Runtime pin | `PRIME_AGENT_RUNTIME.json` records package, version, R2 tarball URL, and SHA-256; `scripts/check-prime-agent-runtime.mjs` fails `npm run check` on any drift between manifest, `packages/fleet-prime/package.json`, `web/server/package.json`, and both lockfiles |
-| Tarball verification | With `PRIME_RUNTIME_VERIFY_TARBALL=1` (set in the release workflow), the checker downloads the tarball and verifies SHA-256 against the manifest and SHA-512 integrity against the lockfile |
-| Release age floor | `.npmrc` sets `min-release-age=7` — npm (>= 11.10) never resolves a package version published less than 7 days ago; urgent security patches override with `npm install --min-release-age=0 <pkg>` |
-| Dependabot | `.github/dependabot.yml` applies the same 7-day `cooldown` to npm (root and `/web`) and GitHub Actions updates; engine-managed dependencies (`@anthropic-ai/sdk`, `@google/genai`, `@mistralai/mistralai`, `chalk`, `esbuild`) are ignored at the root because they arrive via the runtime pin |
-| Release integrity | The packed launcher ships with a `SHA256SUMS` file on each GitHub release; prior releases stay downloadable for rollback |
-| Action pinning | Workflow actions are pinned to full-length commit SHAs |
+The engine and the toolchain are pinned against substitution:
 
-## Vulnerability reporting
+- **Engine tarballs.** `PRIME_AGENT_RUNTIME.json` pins `prime-agent` 0.8.1 with its SHA-256; the tarball URL (Qredence's R2 mirror) is cross-checked against `packages/fleet-prime/package.json`, `web/server/package.json`, the `pnpm-lock.yaml` specifier **and** its integrity entry by `scripts/check-prime-agent-runtime.mjs`. With `PRIME_RUNTIME_VERIFY_TARBALL=1` (set on the CircleCI release job) the script downloads the tarball and verifies both SHA-256 against the manifest and SHA-512 against the lockfile. `pnpm-workspace.yaml` sets `blockExoticSubdeps: false` for exactly this reason and documents that the upstream runtime's own R2 tarball pins are hash-verified here and by the release smoke test.
+- **Dependency policy.** `minimumReleaseAge: 10080` (7 days, mirrored by the Dependabot cooldown) keeps freshly-published versions out until they have soaked; `trustPolicy: no-downgrade` rejects packages published without provenance where an earlier version had it, with four documented exclusions (`@pierre/theme@2.0.0`, `semver@5.7.2`/`6.3.1`, `undici-types@6.21.0`).
+- **Security pins with reasons** (all in `pnpm-workspace.yaml`): `rimraf: 6.1.2`, `shell-quote: ^1.10.0`, `nanoid: ^3.3.18` (GHSA-2v37-7h3g-55p8 — nanoid < 3.3.18 can loop indefinitely, via postcss), `cytoscape: 3.34.0` (3.34.1 shipped without provenance — trust downgrade), `shiki: 4.4.2` (unify streamdown/pierre type surface), `rolldown: 1.2.4` (1.2.5 re-chunks the client graph +24% eager, tripping the bundle contract).
+- **Known unfixable advisory.** GHSA-jmr9-qjv8-65gv (high): `extract-zip <= 2.0.1` unvalidated symlink path traversal. It is reachable through the pinned runtime's dependency tree (`packages/fleet-prime > prime-agent > extract-zip` and `web/server > prime-agent > extract-zip`). There is no patched release to override to (the latest extract-zip is 2.0.1, from 2020), so it **cannot be fixed from Fleet** — the dependency belongs to upstream. Blast radius: the vulnerability is only exploitable where extract-zip actually unzips an attacker-influenced archive inside the agent's work; the code runs with your user permissions either way, which is the same trust the agent has everywhere else. `docs/guides/upstream-runtime.md` mandates rechecking the advisory on every runtime bump and reporting upstream before adopting a release that still resolves 2.0.1.
 
-`SECURITY.md` asks for private disclosure through GitHub private
-vulnerability reporting on the repository's Security tab — never a public
-issue. Reports should include a minimal reproduction, affected version, and
-impact; acknowledgment is promised within 5 business days. Only the latest
-release line receives security fixes (the file's table lists `0.7.x` as
-supported; treat "latest release line" as the operative rule).
+## Secrets handling
 
-## Related
+- **No tokens in the repo.** The pipeline stores exactly one credential: a fine-grained `GITHUB_TOKEN` in the CircleCI `github-release` context (Contents read/write on this repository only, used to create the GitHub release). npm publishing uses OIDC trusted publishing — `NPM_ID_TOKEN` is minted per job from the CircleCI OIDC endpoint with audience `npm:registry.npmjs.org`; no `NPM_TOKEN` exists anywhere. See [release pipeline](deployment--release-pipeline).
+- **Provider keys stay in the environment.** The server maps each built-in provider to its canonical env var (`web/server/src/prime-provider-env-map.ts`, e.g. `openai → OPENAI_API_KEY`, `deepseek → DEEPSEEK_API_KEY`) and uses it only to label the Settings field where you paste a key; keys are handled by the engine's own `AuthStorage`, not by Fleet code paths.
+- **Transcript-derived labels are scrubbed.** `redactSessionLabelSecrets` in `web/protocol/src/session-label.ts` strips credential-shaped values (`sk-…`, `github_pat_`/`ghp_…`, Slack `xox…`, Google `AIza…`) and `name: value` pairs keyed by api key/token/password/secret patterns **before** a label derived from a transcript reaches browser chrome.
+- **npm package hardening.** `docs/guides/releasing.md` recommends (post-bootstrap) requiring 2FA and disallowing tokens on the npm package so only the trusted publisher can publish.
 
-- [Deployment](deployment) — state locations under `~/.prime/agent/`
-- [Release pipeline](deployment--release-pipeline) — verified build and publish
-- [OpenUI artifacts](features--openui-artifacts) — artifact rendering feature
-- [Web API](api--web-api) — the HTTP surface these controls protect
+## Intentionally not present
+
+- **Authentication and multi-user support** — the tool serves one user on one machine over loopback; adding auth would add secrets to manage without closing a real boundary.
+- **TLS on the local loopback** — a self-signed cert for `localhost` buys nothing against a local attacker who is already your user, and breaks the zero-config launcher.
+- **Sandboxed execution of agent actions** — per `SECURITY.md`, worker/kernel isolation is for lifecycle and recovery, not containment. The product trusts the user; the user is expected to review what the agent does.

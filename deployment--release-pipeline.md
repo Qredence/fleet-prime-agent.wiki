@@ -1,172 +1,86 @@
 # Release pipeline
 
-Active contributors: Zachary BENSALEM, Sebastian Müller, Seth Karten, kt
+**Active contributors:** Zachary BENSALEM
 
-The release pipeline builds, smoke-tests, and publishes the packed
-`@qredence/fleet-prime` launcher. It explicitly never publishes or rebuilds
-the Prime Agent engine itself: the engine is a stock, checksum-pinned tarball
-from the Qredence R2 mirror, recorded in `PRIME_AGENT_RUNTIME.json` (see
-[Deployment](deployment)). The workflow states this in its header comment.
+Fleet releases run on CircleCI. Pushing a `v*` tag builds, checks, smoke-tests, publishes `@qredence/fleet` to npm via OIDC trusted publishing, and creates the GitHub release with the tarball and `SHA256SUMS`. The GitHub Actions release workflow was removed in PR #100 (2026-08-31); CircleCI is the single release system. The as-built source of truth is `.circleci/config.yml` plus `scripts/publish-github-release.mjs` and `scripts/check-web-release.mjs`; the operator-facing checklist is `docs/guides/releasing.md`.
 
-## Trigger
+## Pipeline overview
 
-`.github/workflows/release-prime-agent.yml` runs on:
+```mermaid
+graph LR
+    A["git tag v0.5.0 &amp; push"] --> B["CircleCI release workflow<br/>(context: github-release)"]
+    B --> C["checkout + system deps + pnpm 11.15.1<br/>+ pnpm install --frozen-lockfile"]
+    C --> D["Resolve release version<br/>CIRCLE_TAG#v → semver check → $RELEASE_VERSION"]
+    D --> E["pnpm run build<br/>(web build + check:bundle + bundle into dist/web)"]
+    E --> F["pnpm run check<br/>PRIME_RUNTIME_VERIFY_TARBALL=1"]
+    F --> G["Stamp version from tag<br/>pnpm --dir packages/fleet-prime version"]
+    G --> H["Pack → dist-release/qredence-fleet-&lt;v&gt;.tgz"]
+    H --> I["Smoke test packed artifact<br/>scripts/check-web-release.mjs"]
+    I --> J["Upgrade npm to latest<br/>(needs >= 11.5.1)"]
+    J --> K["npm publish --access public<br/>NPM_ID_TOKEN from CircleCI OIDC"]
+    K --> L["SHA256SUMS over tarball"]
+    L --> M["scripts/publish-github-release.mjs<br/>GitHub release + assets"]
+```
 
-- Push of a tag matching `v[0-9]*` (for example `v0.2.0` or `v0.2.0-beta.1`).
-- Manual `workflow_dispatch` with a required `version` input.
+## Step by step
 
-A leading `v` is stripped from either source, and the result must match
-`^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$` or the run fails early.
-Concurrency is grouped per ref with `cancel-in-progress: false`, so two
-release runs for the same ref queue instead of killing each other. The
-workflow-level permission is `contents: read`; only the publish job escalates
-to `contents: write`.
+Every step below is one `run` block in the `release` job of `.circleci/config.yml`, in order. The executor is `cimg/node:22.23.2`; the job attaches the `github-release` CircleCI context and only fires for tags matching `/^v[0-9].*/` (branch filters ignore everything).
 
-## Jobs
+1. **Checkout, system dependencies, pnpm, install.** Installs the cairo/pango/rsvg native deps the design stack needs, `fd-find` + `ripgrep` (with the `fdfind` → `fd` symlink), pins pnpm 11.15.1, restores the lockfile-keyed pnpm cache, and runs `pnpm install --frozen-lockfile` from the single root lockfile.
+2. **Resolve release version.** Strips the leading `v` from `CIRCLE_TAG`, validates it against semver (`^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$`, so `0.5.0-beta.1` is fine), exports `RELEASE_VERSION` through `$BASH_ENV`, and fails the job on a malformed tag.
+3. **Build web release bundle.** `pnpm run build` = `build:web:release`: builds `@prime-agent/web`, enforces the eager-graph bundle contract (`check:bundle`), then `scripts/build-web-release.mjs` copies the client build and esbuild-bundles the server into `packages/fleet-prime/dist/web/` (externals match the package's pinned dependencies, so the engine tarball stays external).
+4. **Run checks with runtime tarball verification.** `pnpm run check` with `PRIME_RUNTIME_VERIFY_TARBALL=1`. This is the full validation suite, and the runtime check goes beyond the usual manifest cross-check: `scripts/check-prime-agent-runtime.mjs` downloads the pinned tarball from the R2 mirror, verifies its SHA-256 against `PRIME_AGENT_RUNTIME.json` **and** its SHA-512 against the `pnpm-lock.yaml` integrity entry. A release never publishes against an engine tarball whose bytes have not been verified this exact run.
+5. **Stamp fleet package version.** `pnpm --dir packages/fleet-prime version ${RELEASE_VERSION} --no-git-tag-version --allow-same-version`. The committed `package.json` carries a placeholder version (currently `0.1.0`); the release version exists only inside this job, taken from the tag. The git tree never carries release versions, and a rebuilt tag reproduces the same stamp.
+6. **Pack release artifact.** `pnpm pack` into `dist-release/`, asserting `dist-release/qredence-fleet-${RELEASE_VERSION}.tgz` exists.
+7. **Smoke test packed artifact.** `node scripts/check-web-release.mjs --package dist-release/…tgz`. The smoke test installs the exact packed tarball into a temporary global npm prefix, verifies both bins plus `dist/web/launcher.mjs` and `dist/web/server/server.js` landed, boots the launcher from an empty workspace (`--host 127.0.0.1 --port 0`), parses the printed URL, and checks: `GET /` is 200, `GET /api/health` returns `ok: true`, `GET /api/workspace/tree` reports the workspace root, and one client JS asset is served. It then sends `SIGTERM` and requires a clean shutdown (exit code 143 accepted) and greps the output for missing-module errors. This is the last gate before publish.
+8. **Upgrade npm for trusted publishing.** `sudo npm install --global npm@latest` — trusted publishing needs npm >= 11.5.1 on Node 22.14+.
+9. **Publish to npm.** From `packages/fleet-prime`: `export NPM_ID_TOKEN=$(circleci run oidc get --claims '{"aud": "npm:registry.npmjs.org"}')` then `npm publish --access public`. No npm token is stored anywhere — the job exchanges its short-lived CircleCI OIDC token (audience `npm:registry.npmjs.org`) for a publish token at publish time.
+10. **Generate checksum.** `sha256sum` of the tarball into `dist-release/SHA256SUMS` (printed to the log).
+11. **Publish GitHub release.** `node scripts/publish-github-release.mjs` (see below).
 
-### release-context — resolve release version
+Finally `dist-release/` is stored as CircleCI artifacts.
 
-Validates the version string from the tag or dispatch input and exports it
-as the `version` output for the other jobs. Timeout 5 minutes.
+## GitHub release script
 
-### build — build, pack, and smoke test
+`scripts/publish-github-release.mjs` requires `GITHUB_TOKEN`, `RELEASE_VERSION`, and `CIRCLE_SHA1`. It derives owner/repo from `packages/fleet-prime/package.json` `repository.url` (not from `CIRCLE_PROJECT_USERNAME`/`REPONAME`, which are unreliable for app-connected projects — a fix that landed inside PR #100). It:
 
-Timeout 45 minutes, ubuntu-latest. Steps in order:
+- finds the release for tag `v<version>` or creates it, targeting the tagged commit (`CIRCLE_SHA1`), marking prereleases when the version contains `-`
+- the release **name is the bare tag** (`v0.5.0`); the body is generated notes that start with "Fleet Prime release `<version>`", list the two artifacts, state that npm publishing used trusted publishing **without provenance attestations**, and instruct verifiers to check the SHA-256 before installing
+- uploads `qredence-fleet-<version>.tgz` and `SHA256SUMS` as assets, deleting any same-named asset first, so a re-run of the job replaces the assets instead of failing on a conflict
 
-1. Checkout with `persist-credentials: false`.
-2. Setup pnpm 11.15.1 (no install), Node 22 with npm cache, pnpm store cache
-   keyed on `web/pnpm-lock.yaml`.
-3. Install system dependencies (`libcairo2-dev`, `libpango1.0-dev`,
-   `libjpeg-dev`, `libgif-dev`, `librsvg2-dev`, `fd-find`, `ripgrep`, plus a
-   `fdfind → fd` symlink) — the same set as `ci.yml`.
-4. `npm ci`, then `pnpm install --dir web --frozen-lockfile`.
-5. `npm run build` (which is `build:web:release`).
-6. `npm run check` with `PRIME_RUNTIME_VERIFY_TARBALL=1`, so the runtime
-   manifest check downloads the pinned tarball and verifies its SHA-256 and
-   the lockfile's SHA-512 integrity field.
-7. Stamp the version: `npm --prefix packages/fleet-prime version
-   "${RELEASE_VERSION}" --no-git-tag-version --allow-same-version`.
-8. Pack: `npm pack ./packages/fleet-prime --pack-destination dist-release`,
-   then assert `dist-release/qredence-fleet-prime-<version>.tgz` exists.
-9. Smoke test: `node scripts/check-web-release.mjs --package <tarball>`.
-10. Generate `SHA256SUMS` next to the tarball and upload both as the
-    `fleet-prime-<version>` workflow artifact (`if-no-files-found: error`).
+## Required one-time setup
 
-### publish — publish GitHub release
+From `docs/guides/releasing.md`:
 
-Downloads the artifact and, using the workflow's `GH_TOKEN`:
+1. **CircleCI context `github-release`** holding `GITHUB_TOKEN`: a fine-grained GitHub PAT with Contents read/write on `Qredence/fleet-prime-agent` only. The release job attaches this context; it is the only stored credential in the pipeline.
+2. **npm trusted publisher.** On npmjs.com under `@qredence/fleet` → Trusted Publishing, add a **CircleCI** publisher with the organization ID and project ID from `.circleci/info.yml`, the pipeline definition ID from CircleCI Project Settings, and VCS origin `github.com/Qredence/fleet-prime-agent`, allowing `npm publish`. Optionally bind it to the `github-release` context ID as well.
 
-- If release `v<version>` exists, uploads `dist-release/*` with `--clobber`.
-- Otherwise creates the release with generated notes describing the two
-  artifacts (tarball + SHA256SUMS) and a reminder that the runtime is the
-  pinned stock tarball.
-- Versions containing `-` (prerelease suffixes like `0.2.0-beta.1`) get the
-  `--prerelease` flag.
+Recommended hardening: after trusted publishing works, set the package to "Require two-factor authentication and disallow tokens" on npm, and consider a CircleCI context expression such as `not job.ssh.enabled` (npm rejects OIDC tokens from SSH reruns).
 
-No npm publish happens anywhere in this pipeline; distribution is GitHub
-releases plus the R2 tarball mirror.
+## The 0.1.0 bootstrap story
 
-## Release build scripts
+npm's trusted-publisher settings require the package to already exist, so the first version cannot use trusted publishing. `@qredence/fleet@0.1.0` was therefore published once, manually, with 2FA (`pnpm run build:web:release && npm publish ./packages/fleet-prime --access public` after `npm login`). Every tagged release after that (v0.5.0 was the first CircleCI-published release, 2026-08-31) flows through this pipeline with no stored npm token. The bootstrap will not repeat for `@qredence/fleet`.
 
-### scripts/build-web-release.mjs
+## The no-provenance trade-off
 
-Bundles the built TanStack Start output into the launcher package:
+npm provenance attestations are not supported for CircleCI trusted publishing yet, so Fleet releases publish **without** them (stated in the release notes and in `docs/guides/releasing.md`). Compensating controls: the OIDC publish is bound to the specific CircleCI org/project/pipeline-definition, the tarball is smoke-tested before publish, and `SHA256SUMS` is attached to the GitHub release for verifiers. If npm adds CircleCI provenance support, revisit — until then the trade-off is documented, not hidden.
 
-1. Requires `web/app/dist/server/server.js` and `web/app/dist/client/` to
-   exist (run `pnpm --dir web --filter @prime-agent/web build` first).
-2. Wipes and recreates `packages/fleet-prime/dist/web/`, copies the client
-   tree to `dist/web/client/`.
-3. esbuild-bundles the server entry: `bundle: true`, `format: esm`,
-   `platform: node`, `target: node22`, `splitting: true`, output to
-   `dist/web/server/`.
-4. Externalizes everything that must resolve from the installed package's
-   `node_modules` at runtime: all dependencies and optionalDependencies of
-   `packages/fleet-prime/package.json` (the pinned tarballs: `prime-agent`,
-   `@earendil-works/pi-agent-core`, `@earendil-works/pi-ai`, plus React 19),
-   and native or otherwise unbundlable modules (`@mariozechner/clipboard`,
-   `@silvia-odwyer/photon-node`, `debug`, `hosted-git-info`, `koffi`,
-   `react`, `react-dom`, `use-sync-external-store`, `undici`, `zeromq`, with
-   `/*` suffixes for subpath imports).
-5. Copies `scripts/prime-agent-web-launcher.mjs` to `dist/web/launcher.mjs`.
+## Day-2 operations
 
-The result is exactly what `npm pack` ships (the package's `files` list is
-`bin` and `dist`).
+- **Re-running a failed release job.** "Rerun job from start" in CircleCI. Everything is idempotent up to publish: the version stamp uses `--allow-same-version`, the pack overwrites, and the smoke test is stateless. If the failure happened after `npm publish` succeeded, do **not** re-publish the same version (npm forbids it); re-run only the GitHub-release step by rerunning the job — `publish-github-release.mjs` reuses the existing release and replaces same-named assets, so the second run repairs the release page instead of duplicating anything.
+- **Deleting a bad tag/release.** Delete the GitHub release, delete the git tag, fix, re-tag. A published npm version can never be reused: if the version already reached npm, ship a new version (patch bump) instead — npm republishing is impossible and that is deliberate.
+- **Scheduled-run hygiene.** The `ci` workflow is gated with `when: not equal [schedule, << pipeline.trigger.type >>]`, so scheduled pipeline runs do not trigger the CI jobs; only the `release` workflow reacts to tags.
 
-### scripts/check-web-release.mjs
+## What CI (non-release) runs
 
-Release smoke test, also runnable as `npm run check:web:release`:
+Both CI systems run the same shape, so a PR is checked twice by design:
 
-1. Takes `--package <tarball>` or falls back to an existing
-   `qredence-fleet-prime-*.tgz` at the repo root or packs one fresh
-   (after asserting `dist/web/launcher.mjs` was built).
-2. Installs the tarball into a temp npm prefix with `npm install --global`
-   (prefix-scoped, so nothing touches the real global install).
-3. Asserts `bin/fleet-prime` and `bin/fleet-agent` exist, plus
-   `dist/web/launcher.mjs` and `dist/web/server/server.js` inside the
-   installed package.
-4. Boots `fleet-prime --host 127.0.0.1 --port 0` in a temp workspace (60s
-   startup timeout, waits for the `Fleet Prime interface: <url>` line).
-5. Probes `GET /` (200), `GET /api/health` (`ok: true`),
-   `GET /api/workspace/tree` (root must match the temp workspace via
-   `realpath`), and one client JS asset found by recursive scan of
-   `dist/web/client` (commit `135138f5a` made this scan recursive so assets
-   nested under `assets/` or `brand/` are still detected).
-6. Sends SIGTERM and requires a clean exit (code 143 or SIGTERM) and no
-   `ERR_MODULE_NOT_FOUND` / `Cannot find package` in the captured output.
+| | GitHub Actions | CircleCI |
+| --- | --- | --- |
+| Trigger | push/PR to `main` | pushes/PRs (tags ignored; scheduled triggers excluded) |
+| Build + check job | `build-check`: `pnpm run build` then `pnpm run check` | `build-check`: identical |
+| Test job | `test-web`: `pnpm run test:web` | `test-web`: per-package vitest with JUnit output, stored as test results and artifacts |
+| Gate | `build-check-test` (verifies both) | `ci-success` (requires both) |
+| Extras | `nightly-sanity.yml` (daily 09:00 UTC, build + check + tests), `changelog-fragment.yml` (PR fragment check) | — |
 
-## Manual release steps (AGENTS.md)
-
-The documented operator sequence for a Fleet release:
-
-1. Upgrade the runtime pin if needed; then `npm install`, `pnpm --dir web
-   install`, and `npm run check`.
-2. `npm run build && npm run build:web:release && npm run release:pack`
-   (the last is `npm pack ./packages/fleet-prime`).
-3. Tag the repository; pushing the `v*` tag triggers the workflow above.
-   Do not publish Prime Agent itself from Fleet.
-
-## Changelog fragment gate
-
-`.github/workflows/changelog-fragment.yml` runs on PRs to `main` (skipped for
-bot authors and for PRs labeled `no-changelog`; PRs touching more than 3000
-files must split or take the label). It requires that any change under
-`packages/fleet-prime/src/` is accompanied by an added fragment at
-`packages/fleet-prime/.changes/<name>.md` (direct children only, non-empty,
-not `README.md`). `scripts/lib/changelog-fragments.mjs` provides the
-fragment-to-release-section assembly used when cutting a changelog. Note that
-the launcher package currently has no `src/` directory (only `bin/` and the
-gitignored `dist/`), so this gate passes vacuously today; see
-[Cleanup opportunities](cleanup-opportunities).
-
-## Nightly sanity
-
-`.github/workflows/nightly-sanity.yml` runs daily at 09:00 UTC and on
-dispatch: the full `npm ci` + `pnpm install --dir web` + `npm run build` +
-`npm run check` + `npm run test:web` sequence on ubuntu-latest with a 20
-minute timeout. It catches dependency or toolchain drift between releases.
-
-## CI parity
-
-Both GitHub Actions (`.github/workflows/ci.yml`) and CircleCI
-(`.circleci/config.yml`) run the same two validation paths on push/PR to
-`main`:
-
-- **build-check**: `npm run build` then `npm run check` (runtime manifest
-  verification, Biome lint/format, installer static checks, rendering
-  contract checks, web typechecks).
-- **test-web**: `npm run build` then the web workspace vitest suites.
-  CircleCI splits this into per-package test runs
-  (`@prime-agent/web`, `@prime-agent/web-server`) with JUnit output and
-  stores results/artifacts.
-
-Each system has an aggregate gate job (`build-check-test` on GitHub,
-`ci-success` on CircleCI). GitHub Actions additionally gates PRs with the
-changelog fragment workflow; the release workflow only runs on tags or
-dispatch.
-
-## Related
-
-- [Deployment](deployment) — installer, runtime pin, state locations
-- [packages/fleet-prime](packages--fleet-prime) — what gets packed
-- [How to contribute](how-to-contribute--patterns-and-conventions) —
-  `npm run check` and the development loop
+Releases are CircleCI-only because that is where the trusted-publisher binding (org/project/pipeline-definition IDs) lives; duplicating publishes on GitHub Actions would need a second trusted publisher and a second set of OIDC bindings, and the GitHub Actions release workflow was deleted in PR #100 to keep exactly one publish path.

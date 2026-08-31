@@ -1,146 +1,90 @@
-# OpenUI component system
+# OpenUI rendering
 
-Active contributors: Zachary BENSALEM
+**Active contributors:** Zachary BENSALEM
 
 ## Purpose
 
-Fleet renders model-generated user interfaces inline in chat messages using [OpenUI](https://openui.dev) (`@openuidev/react-lang` + `@openuidev/react-ui`). The design package owns the component library the model may use, the renderer that splits assistant text into markdown and UI segments, the action bridge back into the chat, and the CSP-sandboxed `HtmlArtifact` iframe. The generated library spec also flows back into the server prompt, so what the model is told about and what actually renders can never drift. Artifact persistence and the CSP security story are covered in [OpenUI artifacts](features--openui-artifacts); this page is the component system itself.
-
-## Directory layout
-
-```
-src/components/openui/
-  openui-library.tsx    31 defineComponent defs + createLibrary (openUILibrary)
-  openui-renderer.tsx   GenerativeTextRenderer: segmentation, Renderer wiring, actions, diagnostics
-  inline-renderer.tsx   re-export of GenerativeTextRenderer for the chat shell
-  openui-utils.ts       fence scanning: segmentOpenUIContent, stripOpenUIWrapper, isOpenUIProgram
-  html-artifact.tsx     HtmlArtifactDef + OpenUIHtmlFrame (sandboxed iframe) + OpenUIHtmlArtifactView
-  charts.tsx            LineChartDef, DonutChartDef
-  data.tsx              DataTableDef, MetricGroupDef + sort/format helpers
-  tones.ts              tone enum schemas + Tailwind class maps
-web/protocol/src/
-  openui-signatures.ts      @generated: openUIPromptSpec from openUILibrary.toSpec()
-  openui-schema.generated.json  @generated: openUILibrary.toJSONSchema()
-  openui-prompt.ts          buildOpenUIPrompt(mode, { artifact })
-  openui-artifact.ts        validateAndNormalizeOpenUIHtmlArtifact (CSP sanitizer)
-web/design/scripts/
-  generate-openui-contract.ts  writes/checks the two generated protocol files
-  openui-render-check.tsx      parse + static render + happy-dom render harness
-```
-
-## How it works
-
-### The library
-
-`openui-library.tsx` defines each component with `defineComponent({ name, description, props: z.object(...), component })` and registers all 31 in `createLibrary` as `openUILibrary`. Prop schemas are zod objects whose `.describe()` strings become the model-facing documentation. The current catalog:
-
-- Layout: `Root`, `Stack`, `Grid`, `Group`, `Divider`
-- Content: `Heading`, `Text`, `Badge`, `Callout`, `KeyValue`, `Metric`, `MetricGroup`, `ProgressBar`, `List`, `CodeBlock`, `Card`
-- Data: `Table`, `DataTable` (sortable columns, currency/percent formatting), `BarChart`, `LineChart`, `DonutChart`
-- Interaction: `Button`, `Input`, `Select`, `Switch`, `Modal`, `Disclosure`, `Todo`, `Citation`, `PanelAction`
-- Artifact: `HtmlArtifact`
-
-Components render Fleet's own shadcn/Base-UI primitives (`Button`, `Card`, `Table`, `Dialog`, …), so generated UI inherits the product theme. Tones map through `tones.ts`: five surface tones (`default`, `info`, `success`, `warning`, `danger`) plus text tones, each with Tailwind class maps used by Badge, Callout, Card, and Text.
-
-Two components bridge into the host:
-
-- `PanelAction` triggers a `fleet.open_panel` action with a zod-validated payload (`RightPanelIdSchema` + optional `WorkspaceRelativePathSchema` from `web-protocol/fleet-contract`). The renderer encodes it as the message string `fleet-prime:open-panel:<json>`, which the app decodes with `decodeOpenPanelActionMessage` and turns into a panel open + path selection. This is the only navigation a generated block can request.
-- `Button` triggers either a conversational message (`@ToAssistant` style) or an action composition; both surface through `onAction` as text sent back to the session.
-
-### Segmenting and rendering
-
-Assistant text is rendered by `GenerativeTextRenderer` (the chat shell uses it as its `TextRendererComponent`). Pipeline:
-
-1. `segmentOpenUIContent` scans for ` ```openui ` / ` ```openui-lang ` fences with a linear fence matcher and emits ordered segments of type `markdown` or `openui`. A response that is a single fence, or a program starting with `root =`, is treated as one OpenUI block. Incomplete trailing fences during streaming stay markdown until closed, so partial programs never parse.
-2. Markdown segments render through `agents/markdown.tsx` (streamdown/shiki).
-3. Each OpenUI segment renders an `OpenUIBlock`, which mounts the OpenUI `Renderer` with `openUILibrary`, per-block state (keyed by `${messageId}:${segmentId}` so state survives re-renders but not identity changes), the `isStreaming` flag, and an `OpenUIArtifactProvider` context for artifact callbacks.
-4. `UiErrorBoundary` (react-error-boundary, reset on content change) wraps each block.
-
-Parse/validation errors collected via `onError`/`onParseResult` render as an `OpenUIDiagnostics` alert with the raw output and a "Repair UI" button; repair sends the canned message "Repair the invalid OpenUI in your previous response and return a corrected OpenUI block." back through `onOpenUIAction`. Errors are only finalized when streaming completes.
-
-### Actions
-
-`getActionMessage` whitelists what an OpenUI action can emit: `ContinueConversation` messages and the human-friendly message of other actions, plus `fleet.open_panel` (schema-validated). `OpenUrl` actions are rejected at this layer. The resulting string is handed to `onOpenUIAction`, which the app wires to the chat send path.
-
-### HTML artifacts
-
-`HtmlArtifact` renders a model-generated standalone HTML document. `validateAndNormalizeOpenUIHtmlArtifact` in `web-protocol/src/openui-artifact.ts` rejects documents with forbidden elements (`link`, `iframe`, `form`, `base`, …), event-handler attributes, external script sources, `@import`, network APIs, unsafe URL schemes, and enforces a 1MB cap, then injects a strict CSP meta tag (`default-src 'none'; script-src 'unsafe-inline'; ...`). The component renders the result in an `<iframe sandbox="allow-scripts" srcDoc=...>` (`OpenUIHtmlFrame`), shows "Generating artifact…" while streaming, and shows a diagnostic with the raw document when validation fails.
-
-Once streaming ends and validation passes, the component reports the artifact upward through `onArtifactReady` (context-provided), receives an artifact id, and shows an "Open in Artifacts" button; the artifacts panel re-renders the document with `OpenUIHtmlArtifactView` (Rendered/Raw tabs). The full persistence and security story lives in [OpenUI artifacts](features--openui-artifacts).
-
-### The generated contract loop
-
-The library is the single source of truth for what the model may emit:
-
-```mermaid
-graph TD
-    Lib[openui-library.tsx openUILibrary] -->|toSpec / toJSONSchema| Gen[generate-openui-contract.ts]
-    Gen -->|writes| Sig[web/protocol openui-signatures.ts]
-    Gen -->|writes| Schema[web/protocol openui-schema.generated.json]
-    Sig -->|openUIPromptSpec| Prompt[buildOpenUIPrompt in web/protocol]
-    Prompt -->|system prompt rules| Bridge[web/server prime-bridge.ts]
-    Bridge -->|model output| Render[GenerativeTextRenderer + openUILibrary]
-    Gen -.->|--check mode| CI[npm run check:rendering]
-```
-
-`generate-openui-contract.ts` writes both files (Biome-formatted); with `--check` it fails if they are stale. `web/protocol/src/openui-prompt.ts` builds mode-specific prompts (`agent`, `harness`, `plan`, `plan-execution`, plus an `artifact` variant that requires exactly one `HtmlArtifact` under `Root`) with rules like positional arguments only, fence wrapping, and PanelAction restrictions. `web/server/src/prime-bridge.ts` calls `buildOpenUIPrompt` when composing the session system prompt, so adding a def to the library and regenerating the contract is all that is needed to expose it to the model.
+OpenUI is the generative-UI system: when the agent wants to show an interactive interface instead of prose, it emits a DSL block inside its message text, and `web/design/src/components/openui/` renders it live in the chat and re-renders it from the Artifacts panel. The rendering is schema-driven through `@openuidev/react-lang` and `@openuidev/react-ui`, with a Fleet-owned component library, action routing back into the conversation, and sandboxed HTML artifacts. The feature-level story (what agents generate and why) is in [openui artifacts](features--openui-artifacts); this page is the rendering machinery.
 
 ## Key abstractions
 
-| Abstraction | File | Notes |
-| --- | --- | --- |
-| `openUILibrary` | `openui/openui-library.tsx` | `createLibrary` of 31 defs; zod prop schemas double as docs |
-| `GenerativeTextRenderer` | `openui/openui-renderer.tsx` | segmentation + per-block Renderer wiring |
-| `segmentOpenUIContent` | `openui/openui-utils.ts` | linear fence scan producing stable segment ids |
-| `getActionMessage` / `decodeOpenPanelActionMessage` | `openui/openui-renderer.tsx` | action whitelist and panel-action codec |
-| `HtmlArtifactDef` / `OpenUIHtmlFrame` | `openui/html-artifact.tsx` | validated, sandboxed artifact rendering |
-| `validateAndNormalizeOpenUIHtmlArtifact` | `web/protocol/src/openui-artifact.ts` | CSP sanitizer + 1MB cap |
-| `buildOpenUIPrompt` | `web/protocol/src/openui-prompt.ts` | mode/artifact prompt generation from the spec |
-| `generate-openui-contract.ts` | `web/design/scripts/` | spec/JSON-schema sync gate |
+- `segmentOpenUIContent` / `stripOpenUIWrapper` / `isOpenUIProgram` (`web/design/src/components/openui/openui-utils.ts`) — split message text into `markdown` and `openui` segments; a segment is OpenUI when, stripped of its ` ```openui `/` ```openui-lang ` fence, it starts with `root =`.
+- `GenerativeTextRenderer` (`web/design/src/components/openui/openui-renderer.tsx`) — renders segments; markdown goes to the beui `Markdown`, OpenUI segments go to `OpenUIBlock`.
+- `Renderer` from `@openuidev/react-lang` — parses and executes the DSL, wired with `library={openUILibrary}`, per-block `initialState`, `isStreaming`, `onAction`, `onError`, `onParseResult`, and `onStateUpdate`.
+- `openUILibrary` (`web/design/src/components/openui/openui-library.tsx`) — the Fleet component library: `RootDef`, `StackDef`, `GridDef`, `GroupDef`, `DividerDef`, `HeadingDef`, `TextDef`, `ButtonDef`, `PanelActionDef`, `InputDef`, `CardDef`, `BadgeDef`, `CalloutDef`, `KeyValueDef`, `MetricDef`, `ProgressBarDef`, `ListDef`, `CodeBlockDef`, `TableDef`, `BarChartDef`, `LineChartDef`, `DonutChartDef`, `DataTableDef`, `MetricGroupDef`, `SelectDef`, `SwitchDef`, `ModalDef`, `DisclosureDef`, `TodoDef`, `CitationDef`, `HtmlArtifactDef`. Built on the design system's `ui/` primitives and recharts, with tone classes from `web/design/src/components/openui/tones.ts`.
+- `HtmlArtifactDef` / `OpenUIHtmlFrame` / `OpenUIHtmlArtifactView` (`web/design/src/components/openui/html-artifact.tsx`) — durable self-contained HTML documents rendered in a sandboxed iframe, with a Rendered/Raw tabbed view for the Artifacts panel.
+- `encodeOpenPanelActionMessage` / `decodeOpenPanelActionMessage` (`web/design/src/components/openui/open-panel-action-message.ts`) — the `fleet-prime:open-panel:` message protocol that lets generated UI open a right panel.
+- `collectSessionOpenUIBlocks` (`web/design/src/components/product/fleet-pi/pi/artifacts-utils.ts`) — the Artifacts-panel view of the same blocks, keyed by stable `blockId` (`${messageId}:${segmentId}`).
+- `FleetGenerativeTextRenderer` (`web/design/src/components/product/fleet-pi/chat/generative-text-renderer.tsx`) — the chat-side lazy wrapper: plain markdown is rendered directly, OpenUI content lazily loads the full renderer.
 
-## Contract checks
+## How it works
 
-`openui-render-check.tsx` runs the canned program through the real library in three stages:
+### From text to live UI
 
-1. Parse with `createParser(openUILibrary.toJSONSchema(), "Root")`; fail on validation errors or unresolved references.
-2. `renderToStaticMarkup` of the `Renderer`; assert expected markup (cards, tables, sanitized chart colors, artifact iframe attributes, absence of unsafe anchors/scripts).
-3. Client render into happy-dom with `act()` so recharts 3.x mount effects fire and SVG is actually painted (static markup can never emit it because chart sizing happens in effects).
+Assistant text arrives as ordinary `text` parts. `FleetGenerativeTextRenderer` runs `segmentOpenUIContent` on it; when no OpenUI segments exist it renders plain markdown (cheap path). Otherwise it lazily imports `GenerativeTextRenderer` (a deliberate chunk boundary for the bundle budget) and renders each segment: markdown through the shared `Markdown`, each OpenUI block through `OpenUIBlock` inside a `UiErrorBoundary`. `OpenUIBlock` hands the DSL source to `Renderer` with the Fleet library, keeps per-block state across re-renders via `stateByBlock` keyed by `${messageId}:${segment.id}`, and collects errors from two sources: runtime errors surfaced through `onError`, and, once streaming ends, parse errors plus unresolved references from the `ParseResult` meta. Errors render as an `OpenUIDiagnostics` alert showing the message, the raw JSON error details, the raw generated output, and a "Repair UI" button that sends a canned repair request back through `onAction`.
 
-It also unit-asserts segment identity invariants (a completed block stays stable when text is appended after it), the `data.tsx` sort/format helpers, and that unsafe `HtmlArtifact` documents and `javascript:` citation URLs never render. The check runs in `npm run check:rendering`; see [tooling](how-to-contribute--tooling).
+### Actions
+
+Generated UI can act on the conversation. `getActionMessage` routes `ActionEvent`s: `OpenUrl` actions are ignored (the component opens the validated URL itself via `isSafeExternalUrl`); `fleet.open_panel` actions are validated against `OpenPanelActionSchema` from `web/protocol` and encoded as a `fleet-prime:open-panel:` prefixed message; `ContinueConversation` actions contribute their `message` param; everything else contributes its `humanFriendlyMessage`. The resulting strings flow up as `onOpenUIAction` to `web/app/src/lib/pi/chat-workspace-shell.tsx`, which decodes panel actions (via `decodeOpenPanelActionMessage`) to open/focus a right panel and otherwise sends the text as a new user message.
+
+```mermaid
+sequenceDiagram
+    participant M as Assistant text part
+    participant S as segmentOpenUIContent
+    participant R as Renderer (@openuidev/react-lang)
+    participant L as openUILibrary
+    participant A as web/app shell
+    M->>S: content
+    S->>R: openui segment (root = ...)
+    R->>L: component defs (ui primitives, recharts)
+    R-->>M: live UI in chat
+    R->>A: onAction → fleet-prime:open-panel:... or message
+    A->>A: decodeOpenPanelActionMessage → setRightPanel / send message
+    R->>A: onArtifactReady (HtmlArtifactDef, after streaming)
+    A-->>A: store artifact → "Open in Artifacts"
+```
+
+### HTML artifacts
+
+`HtmlArtifactDef` defines a component with `title` and `document` props (a complete self-contained HTML document). While streaming it shows a "Generating artifact…" placeholder; once streaming completes, the payload is validated and normalized by `validateAndNormalizeOpenUIHtmlArtifact` from `web/protocol`, and the validated candidate (`assistantMessageId`, `artifactIndex`, `artifact`) is reported once through `onArtifactReady`. `web/app` stores it and returns an artifact id, which the card uses to show an "Open in Artifacts" button wired to `onOpenArtifact`. The document itself renders in `OpenUIHtmlFrame` — an iframe with `sandbox="allow-scripts"`, `srcDoc`, and `referrerPolicy="no-referrer"` — so generated HTML can script itself but never touches the app's origin, storage, or network credentials. Invalid payloads render an `ArtifactDiagnostic` with the validation reason and the raw document. `OpenUIHtmlArtifactView` is the Artifacts-panel variant with Rendered/Raw tabs.
+
+### Artifacts panel
+
+The Artifacts panel keeps generated UI reachable after it scrolls away. `collectSessionOpenUIBlocks` re-derives OpenUI blocks from all assistant text parts (shared with the chat renderer so both see identical blocks), and `GenerativeUiBlockRow` re-renders them through the inline re-export (`web/design/src/components/openui/inline-renderer.tsx`). Technical artifacts come from `derivePrimeAgentArtifactRuns` (`web/design/src/components/product/fleet-pi/pi/prime-agent-artifacts.ts`), which groups tool parts into runs; artifacts with kind `openui-html` render via `OpenUIHtmlArtifactView`, the rest via `ToolResult`/`FileDiff` cards.
+
+### Generated contract
+
+The library is the single source of truth for the contract shared with the model: `web/design/scripts/generate-openui-contract.ts` serializes `openUILibrary.toSpec()` into `web/protocol/src/openui-signatures.ts` (the prompt spec) and `openUILibrary.toJSONSchema()` into `web/protocol/src/openui-schema.generated.json`, formatting both with biome. `pnpm --filter @prime-agent/web-design check:openui-contract` fails when they are stale, and `check:openui` additionally runs `scripts/openui-render-check.tsx` against fixtures. Never edit the generated files by hand.
 
 ## Integration points
 
-- The chat shell uses it via `TextRendererComponent`: `FleetPiAgentChat` passes `GenerativeTextRenderer` (through `inline-renderer.tsx`) into `buildAssistantElements`.
-- The app supplies `onOpenUIAction`, `onOpenUIArtifactReady`, and `onOpenArtifact` callbacks, which thread through `FleetPiAgentChat` → `AssistantMessage` → `OpenUIBlock` → `OpenUIArtifactProvider`.
-- The artifacts panel lists session OpenUI blocks via `collectSessionOpenUIBlocks` (`fleet-pi/pi/artifacts-utils.ts`). See [panels and settings](packages--web-design--panels-settings).
-- `PanelAction` depends on `RightPanelIdSchema` / `WorkspaceRelativePathSchema` in `web/protocol/src/fleet-contract.ts`; new panel ids must be added there first.
+- [OpenUI artifacts feature](features--openui-artifacts) — the end-to-end feature: prompts, generation, and persistence.
+- [Web design system](packages--web-design) — the `ui/` primitives and tone tokens the library composes.
+- [Web protocol](packages--web-protocol) — `openui-signatures.ts`, `openui-schema.generated.json`, `fleet-contract` (`OpenPanelActionSchema`), and `openui-artifact` validation.
+- [Tool cards](packages--web-design--tool-cards) — `FleetGenerativeTextRenderer` is the text renderer wired next to the tool renderer in the chat.
+- [Panels and settings](packages--web-design--panels-settings) — `fleet.open_panel` actions drive the right-panel registry.
+- [Chat state](packages--web-app--chat-state) — where `onOpenUIAction`, `onOpenUIArtifactReady`, and `onOpenArtifact` callbacks live in the app.
 
 ## Entry points for modification
 
-- **Add a component**: define a `defineComponent` def with a zod props schema, add it to the `createLibrary` list in `openui-library.tsx`, run `pnpm --dir web --filter @prime-agent/web-design generate:openui-contract`, and extend the canned program in `openui-render-check.tsx` to cover it.
-- **Change what the model is told**: edit rules/examples in `web/protocol/src/openui-prompt.ts`; regenerate the contract if the library changed.
-- **Tighten artifact security**: `web/protocol/src/openui-artifact.ts` (protocol package, shared by server handlers too) plus assertions in the render check.
-- **Add a new host action**: extend `getActionMessage` with a validated action type and a matching codec/decoder in the app.
+- Adding a generated-UI component: define it with `defineComponent` in `web/design/src/components/openui/openui-library.tsx` (or a sibling like `charts.tsx`/`data.tsx`), add it to the `openUILibrary` component list, then run `pnpm --filter @prime-agent/web-design generate:openui-contract` and commit the regenerated protocol files.
+- Changing segmentation/fence handling: `web/design/src/components/openui/openui-utils.ts` owns the fence pattern and `root =` detection; keep `artifacts-utils.ts` block ids in sync.
+- Action routing: extend `getActionMessage` in `web/design/src/components/openui/openui-renderer.tsx` and, for new panel actions, the schema in `web/protocol` plus the encoder/decoder pair in `open-panel-action-message.ts`.
+- Artifact security or validation: `validateAndNormalizeOpenUIHtmlArtifact` in `web/protocol` and the iframe attributes in `web/design/src/components/openui/html-artifact.tsx`; do not loosen the sandbox without a security review.
 
 ## Key source files
 
-| File | Role |
+| File | Purpose |
 | --- | --- |
-| `web/design/src/components/openui/openui-library.tsx` | component registry |
-| `web/design/src/components/openui/openui-renderer.tsx` | segment renderer + action bridge |
-| `web/design/src/components/openui/openui-utils.ts` | fence segmentation |
-| `web/design/src/components/openui/html-artifact.tsx` | artifact iframe rendering |
-| `web/design/src/components/openui/data.tsx` | DataTable/MetricGroup + helpers |
-| `web/design/scripts/generate-openui-contract.ts` | contract generation/check |
-| `web/design/scripts/openui-render-check.tsx` | render harness |
-| `web/protocol/src/openui-prompt.ts` | prompt builder |
-| `web/protocol/src/openui-signatures.ts` | generated prompt spec |
-| `web/protocol/src/openui-artifact.ts` | artifact validation/CSP |
-| `web/server/src/prime-bridge.ts` | consumes `buildOpenUIPrompt` |
-
-## Related
-
-- [Web design](packages--web-design) — package overview
-- [OpenUI artifacts](features--openui-artifacts) — persistence and CSP security
-- [Panels and settings](packages--web-design--panels-settings) — where PanelAction lands
-- [Tooling](how-to-contribute--tooling) — contract checks in CI
+| `web/design/src/components/openui/openui-utils.ts` | Fence pattern, `root =` detection, content segmentation. |
+| `web/design/src/components/openui/openui-renderer.tsx` | `GenerativeTextRenderer`, `OpenUIBlock`, action routing, diagnostics, per-block state. |
+| `web/design/src/components/openui/openui-library.tsx` | The 31-component Fleet library over design-system primitives and recharts. |
+| `web/design/src/components/openui/charts.tsx` | `LineChartDef` and `DonutChartDef` definitions. |
+| `web/design/src/components/openui/data.tsx` | `DataTableDef` and `MetricGroupDef` definitions. |
+| `web/design/src/components/openui/tones.ts` | OpenUI tone enums mapped to semantic color classes. |
+| `web/design/src/components/openui/html-artifact.tsx` | `HtmlArtifactDef`, sandboxed `OpenUIHtmlFrame`, artifact reporting, and the Rendered/Raw view. |
+| `web/design/src/components/openui/open-panel-action-message.ts` | `fleet-prime:open-panel:` message encoder/decoder. |
+| `web/design/src/components/openui/inline-renderer.tsx` | Inline re-export used by the Artifacts panel. |
+| `web/design/src/components/product/fleet-pi/chat/generative-text-renderer.tsx` | Chat-side lazy wrapper and markdown fast path. |
+| `web/design/src/components/product/fleet-pi/pi/artifacts-utils.ts` | `collectSessionOpenUIBlocks` and block labels. |
+| `web/design/scripts/generate-openui-contract.ts` | Generates `web/protocol` signatures and JSON schema from the library. |

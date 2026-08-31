@@ -1,193 +1,87 @@
-# Web design
+# Web design system
 
-Active contributors: Zachary BENSALEM
+**Active contributors:** Zachary BENSALEM
 
 ## Purpose
 
-`@prime-agent/web-design` is the component library for the Fleet web product. It contains everything visual: the chat shell, message and tool-card rendering, the session sidebar, the right panels (workspace, artifacts, resources, session insights), the settings dialog, the generative-UI (OpenUI) system, and the animation and primitive layers beneath them. It is a private, un-built package: there is no compile step and no `dist`; consumers import TypeScript/TSX source directly through the package `exports` map and tsconfig path aliases.
+`web/design` (package `@prime-agent/web-design`, private workspace package) is the single home for every visual and interactive surface of the Fleet web product: UI primitives, the chat component families, right-panel and settings surfaces, OpenUI rendering, and shared style tokens. It is browser code only — it talks HTTP through [web app](packages--web-app) callers and never imports `prime-agent` (see [web interface boundaries](how-to-contribute--patterns-and-conventions)). The package is consumed by `web/app` via subpath exports; nothing outside the workspace depends on it.
 
-The only in-repo consumer is [`@prime-agent/web`](packages--web-app) (the TanStack Start app). The design package never imports `prime-agent` or any engine code; its contract with the runtime is the typed frames in `@prime-agent/web-protocol` (see [architecture](overview--architecture)).
+The design system is deliberately split into layers so that third-party registry code stays auditable while product code stays small:
 
-The package is the largest in the repo: ~250 source files, ~43k lines (src + scripts). The biggest single files are `session-sidebar.tsx` (2104 lines), `ai-sidebar.tsx`, `animated-sidebar.tsx`, and `openui-library.tsx` (952 lines).
-
-## Directory layout
-
-```
-web/design/
-  package.json            exports map, check:* scripts
-  components.json         shadcn CLI config (style base-nova, registries @beui + @assistant-ui)
-  scripts/                rendering contract checks (tsx, run via npm run check:rendering)
-  src/
-    styles/globals.css    Tailwind 4 theme, imported once by the app
-    components/
-      agents/             chat shell: message turns, tool cards, input bar, streaming
-      fleet-pi/           Fleet product composition: sidebar, chat, panels, layout, settings
-      openui/             generative UI: defineComponent registry, renderer, HTML artifact
-      motion/             animated components built on motion/react
-      elements/           mid-level chat elements: composer, model selector, plans
-      *.tsx (root)        shadcn/Base-UI primitives: button, dialog, tabs-subtle, slider, sonner...
-    lib/                  utils, canvas/panel width persistence, easing + spring tokens,
-                          workspace-path-nav, ui-preferences, pi/chat-helpers
-    hooks/                use-mobile, use-proximity-hover
-```
-
-## Package exports map
-
-Defined in `web/design/package.json`. Wildcards expose whole trees; a handful of `lib/` modules are listed explicitly. Everything resolves into `src/` with no build.
-
-| Export | Target | Notes |
-| --- | --- | --- |
-| `./globals.css` | `src/styles/globals.css` | Tailwind 4 theme; imports `agent-ui.css`, `fleet-pi-agent-chat.css`, `discrete-tab.css`, OpenUI layered styles |
-| `./components/fleet-pi/*` | `src/components/fleet-pi/*` | Fleet-specific composition |
-| `./components/agents/*` | `src/components/agents/*` | generic chat shell |
-| `./components/openui/*` | `src/components/openui/*` | generative UI |
-| `./components/*` | `src/components/*` | everything else, incl. root primitives |
-| `./lib/*` (explicit entries) | canvas-utils, ease, favicon, horizontal-resize, workspace-path-nav, layout-constants, notify, utils, springs, shimmer-styles, ui-preferences, pi/chat-helpers | individual files |
-| `./lib/hooks/*`, `./lib/pi/*`, `./hooks/*` | matching trees | wildcard exports |
-
-`tsconfig.json` maps `@prime-agent/web-design/*` to `./src/*` and `@prime-agent/web-protocol/*` to `../protocol/src/*`, so intra-workspace imports resolve without a package build.
-
-## Component families
-
-### components/agents: generic chat shell
-
-The layer that knows how to render a `ChatMessage[]` stream regardless of product. Key pieces:
-
-- `chat-app.tsx`: thin shell that wraps `AnimatedSidebarProvider` (from motion) with a rounded bordered surface.
-- `message-turns.tsx`: `UserTurn`, `AssistantTurn`, and the pure `buildAssistantElements()` walk that turns normalized assistant parts into React elements: groups nested Task/Agent child tools, suppresses `tool-TaskOutput`, joins text parts into one trailing markdown block, and computes stable element keys (`getAssistantToolElementKey`).
-- `message.tsx`, `message-bubble.tsx`, `user-message.tsx`, `message-toolbar.tsx`, `message-scroller.tsx` (+ `message-scroller-rail.ts`): message layout, hover copy/timestamp toolbar, and the auto-following scroll container.
-- `streaming-response.tsx`: wraps a turn body with streaming/complete/error status, copy action, and feedback controls.
-- `input-bar.tsx` (+ `input/` parts: attachment button, effort picker, mode selector, model picker, question bar, send button, suggestions): the composer used by the generic shell.
-- `tools/`: tool-card registry and dispatch; detailed in [tool cards](packages--web-design--tool-cards).
-- `todo-list.tsx`, `tool-approval.tsx`, `tool-result.tsx`, `image-generation.tsx`, `citations.tsx`, `file-diff.tsx`, `code-block.tsx`, `markdown.tsx`: presentational cards reused by both dispatch layers.
-- `question/`: `tool-Question` rendering and prompt configuration.
-- `agent-activity/`: the collapsible activity trace row (search/edit/run items) shown under streaming turns.
-- `ai-sidebar.tsx`: a 33k generic AI sidebar used as the base of the Fleet session sidebar.
-- `utils/`: `chat-message-parts.ts` part guards, `tool-part-normalizer.ts` (parses stringified JSON in `input`/`output`/`result`), `format-tool.ts` (`getToolStatus`, elapsed time).
-
-### components/fleet-pi: Fleet product composition
-
-Fleet-specific wiring over the generic shell. Detailed sub-pages: [panels and settings](packages--web-design--panels-settings), [tool cards](packages--web-design--tool-cards).
-
-- `session-sidebar.tsx` (2104 lines): project + session navigation: `FleetSessionSidebar` composes `AISidebar` onto `motion/animated-sidebar`, with project folders, session lists, rename/delete dialogs, thread search, and new-project flows. Pure sorting/visibility helpers live in `session-sidebar-model.ts`.
-- `chat/`: `fleet-pi-agent-chat.tsx` (the Fleet chat surface: turn grouping, welcome state, suggestions, activity items, reasoning panel), `fleet-pi-input-bar.tsx` + `fleet-pi-input-bar-state.tsx` (slash commands, mentions, thinking-level picker state), `fleet-pi-tool-renderer.tsx` (dispatch chain entry point), `beui-tool-normalizer.ts` + `beui-tool-renderer.tsx` (payload-first card rendering), `fleet-turn-status.tsx`, `fork-picker-dialog.tsx`.
-- `pi/`: settings dialog (`settings-dialog.tsx` + `settings-sections.ts` + `config-panel/sections`), the right panels (`workspace-panel.tsx`, `artifacts-panel.tsx`, `resources-panel.tsx`, `session-insights-panel.tsx`, `right-panel-launcher.tsx`), `prime-agent-artifacts.ts` (artifact run derivation/diff), `open-project-folder-dialog.tsx`, `resizable-canvas.tsx`.
-- `layout/`: `chat-workspace-layout.tsx` (header + chat column + panel grid), `chat-header.tsx` (logo, account menu, session controls), `right-panel-context.tsx` (three contexts), `right-panel-registry.tsx` (the four panel definitions), `right-panel-shell.tsx` (renders active panel on desktop + mobile).
-- `primitives/`: `chrome-pill.tsx`, `discrete-tab.tsx`, `item-row.tsx`, `settings-pane.tsx`, `surface.tsx`, `centered-loader.tsx`.
-- `ui-error-boundary.tsx`: `react-error-boundary` wrapper used around OpenUI rendering.
-
-### components/openui: generative UI
-
-The OpenUI component system: a `defineComponent` registry (`openui-library.tsx`, 31 components with zod prop schemas), the `GenerativeTextRenderer` that splits assistant text into markdown and `openui` fence segments, the `HtmlArtifact` CSP-sandboxed iframe renderer, plus `charts.tsx`, `data.tsx` (DataTable/MetricGroup), and `tones.ts`. Covered in [OpenUI component system](packages--web-design--openui).
-
-### components/motion: animated building blocks
-
-Built on `motion/react`, all sharing the tokens in `lib/ease.ts` and `lib/springs.ts`:
-
-- `animated-sidebar.tsx` (31k): full sidebar provider + compound components (rail, trigger, menu, groups) with collapse morphing, keyboard shortcut, and mobile offcanvas.
-- `file-tree.tsx`: animated folder/file tree used by the workspace panel.
-- `action-swap.tsx`, `action-swap-roll.tsx`: icon/label swap transitions.
-- `context-menu.tsx`, `combobox/` + `combobox.tsx`, `animated-select.tsx`, `popover-morph.tsx`, `preview-rail.tsx`, `project-folder.tsx`, `magnetic.tsx`, `shared-layout-bg.tsx`, `validated-input.tsx`, `checkbox.tsx`, `radio.tsx`, `text-shimmer.tsx`.
-- `runtime.tsx`: `MotionRuntime` (`LazyMotion` + `domMax`), also used by the render-check harness.
-
-### components/ root and elements/
-
-- Root (`button.tsx`, `dialog.tsx`, `alert-dialog.tsx`, `tabs-subtle.tsx`, `slider.tsx`, `sonner.tsx`, `sidebar.tsx`, `command.tsx`, `sheet.tsx`, `chart.tsx`, `select.tsx`, `field.tsx`, …): shadcn/Base-UI style primitives installed through the `components.json` CLI config (style `base-nova`, `@beui` and `@assistant-ui` registries).
-- `elements/`: mid-level chat elements: `composer.tsx` (composer primitives + slash/mention matching), `model-selector.tsx`, `fleet-agent-plan.tsx` / `agent-plan.tsx`, `fleet-reasoning-panel.tsx` / `reasoning-panel.tsx`, `prompt-suggestions.tsx`, `thread-search.tsx`, `thinking-indicator.tsx`.
-
-### lib/ and hooks/
-
-- `utils.ts`: `cn()` with a `tailwind-merge` extension that registers the Fleet type-scale tokens (`text-label`, `text-body`, …) as font-size utilities.
-- `canvas-utils.ts`: right-panel width clamping + localStorage persistence (`fleet-prime:v1:right-panel-width`), theme preference (`fleet-prime:v1:theme-preference`) with `applyThemePreference`.
-- `workspace-path-nav.ts`: sandbox-prefix stripping and `agent-workspace/` path normalization; decides whether a tool path opens the workspace or artifacts panel.
-- `ui-preferences.ts`: `fleet-prime:v1:ui-preferences` (density, motion, transcript follow, delete confirm).
-- `pi/chat-helpers.ts`: model/thinking-level option mapping, chat modes, queue labels, session label normalization.
-- `layout-constants.ts`: panel breakpoint (960px), header heights, canvas viewport ratio, prebuilt Tailwind breakpoint classes.
-- `ease.ts`, `springs.ts`: shared motion tokens (enter springs + exit tweens, press/swap/panel/layout/glide springs).
-- `hooks/use-hover-capable.ts`, `hooks/use-hydrated.ts`, `src/hooks/use-mobile.ts`, `src/hooks/use-proximity-hover.ts`.
-
-### scripts/: rendering contract checks
-
-Plain `tsx` scripts run through the package `check:*` scripts and `npm run check:rendering` (root runs message-identities + openui; `web/package.json` additionally runs components + agent-plan-contract). See [tooling](how-to-contribute--tooling) for the CI context.
-
-| Script | Guards |
-| --- | --- |
-| `message-turn-identity-check.tsx` | React key identity rules for assistant tool elements (toolCallId authoritative, unkeyed fragments append-stable) |
-| `generate-openui-contract.ts` | OpenUI library spec/JSON schema stay in sync with generated files in `web/protocol` (`--check` mode) |
-| `openui-render-check.tsx` | canned OpenUI program parses, renders statically, and paints recharts SVG in happy-dom |
-| `component-contract-check.ts` | no duplicate basenames under `src/` and no dead files (doctor.config.jsonc waivers respected) |
-| `agent-plan-contract-check.ts` | `fleetAgentPlanPresentation` step/activeIndex mapping |
+- `src/components/ui` — base primitives (shadcn-style, built on `@base-ui/react`).
+- `src/components/registry` — vendored/forked component libraries (`beui`, `assistant-ui` elements) tracked with checksums in `web/design/component-sources.json`.
+- `src/components/openui` — generative-UI rendering (see [openui](packages--web-design--openui)).
+- `src/components/product/fleet-pi` — the Fleet product surface: chat, panels, settings (see [tool cards](packages--web-design--tool-cards) and [panels and settings](packages--web-design--panels-settings)).
+- `src/lib`, `src/hooks`, `src/styles` — shared utilities, hooks, and the Tailwind entry.
 
 ## Key abstractions
 
-| Abstraction | Lives in | What it gives you |
-| --- | --- | --- |
-| Turn element builder | `agents/message-turns.tsx` | pure parts → elements walk; nested tool grouping; stable keys |
-| Tool dispatch | `agents/tools/tool-renderer.tsx` | part type → specialized card / MCP / custom renderer / registry row |
-| BEUI normalizer | `fleet-pi/chat/beui-tool-normalizer.ts` | payload-first `NormalizedFleetToolPart` with typed detail kinds |
-| Right panel registry | `fleet-pi/layout/right-panel-registry.tsx` | four panels behind one `RightPanelContentProps` surface |
-| OpenUI library | `openui/openui-library.tsx` | 31 `defineComponent` defs with zod schemas; generated prompt spec |
-| Chat workspace layout | `fleet-pi/layout/chat-workspace-layout.tsx` | header/chat-column/panel grid with CSS variable chrome offsets |
-| Animated sidebar | `motion/animated-sidebar.tsx` | collapsible sidebar provider used by `ChatApp` and the session sidebar |
+- `@prime-agent/web-design` exports map (`web/design/package.json`) — the public surface: `./globals.css`, `./components/ui/*`, `./components/registry/beui/*`, `./components/registry/assistant-ui/*`, `./components/openui/*`, `./components/product/*`, `./lib/*` (`canvas-utils`, `ease`, `layout-constants`, `notify`, `springs`, `shimmer-styles`, `ui-preferences`, `utils`, `workspace-path-nav`, `lib/hooks/*`), `./lib/pi/chat-helpers`, and `./hooks/*`. Anything not listed there is private to the package.
+- `SETTINGS_SECTIONS` and `RIGHT_PANEL_REGISTRY` — registries that define, respectively, the settings nav and the right-panel tab set (see [panels and settings](packages--web-design--panels-settings)).
+- `openUILibrary` — the OpenUI component library (`web/design/src/components/openui/openui-library.tsx`) from which the generated contract in `web/protocol` is derived.
+- Surface tokens — `paper`, `floating`, `field`, `ghostButton`, `pressable`, `iconSwap`, `labelSwap` and friends in `web/design/src/lib/surfaces.tsx`, plus the elevation helpers in `web/design/src/lib/elevated.tsx`, `web/design/src/lib/surface-classes.tsx`, and `web/design/src/lib/surface-context.tsx`.
+- `UiPreferences` (`web/design/src/lib/ui-preferences.ts`) — localStorage-backed preferences (`density`, `motion`, `transcript`, `confirmSessionDelete`) under `fleet-prime:v1:ui-preferences`.
+- `ChatModelOption` and thinking-level helpers (`web/design/src/lib/pi/chat-helpers.ts`) — the shared model-selection vocabulary, chat modes (`agent`, `plan`, `harness`), and session-label normalization.
 
 ## How it works
 
-Consumption is source-direct: the app imports like `@prime-agent/web-design/components/fleet-pi/session-sidebar` and Vite compiles the TSX from `web/design/src`. There is no bundling of the design package itself; its `typecheck` script is the only per-package gate, run as part of `pnpm --dir web run typecheck` inside `npm run check:web`.
+The package is a plain workspace package with no build step of its own: `web/app` compiles it in place through its exports map, and the Tailwind entry `web/design/src/styles/globals.css` is imported by `web/app`'s root route (`web/app/src/routes/__root.tsx`) with `?url`. That CSS file is the single style entry: it imports `tailwindcss`, `tw-animate-css`, `shadcn/tailwind.css`, `@openuidev/react-ui` styles, Inter Variable, the beui/agent stylesheets, and `tw-shimmer`, and it declares `@source "../../../app/**/*.{ts,tsx}"` so Tailwind also scans `web/app` class usage. Design tokens (`--surface-1..8`, semantic colors, radii, typography scale) live in its `@theme inline` block; dark mode is a `.dark` class variant.
+
+Registry components are not hand-copied blindly. `web/design/component-sources.json` records each vendored source (`@beui/agents` forked, `@beui/motion` patched, `@assistant-ui/elements` forked), the reviewed revision, and the local patches; `web/design/components.json` configures the shadcn CLI (`style: base-nova`, registries `@beui` and `@assistant-ui`). Contract checks keep the surface honest and run as part of the repo-wide `pnpm run check`:
+
+- `check:components` (`scripts/component-contract-check.ts` + fixtures) validates component prop contracts, with documented `widePropExceptions`.
+- `check:registries` (`scripts/component-registry-check.ts`) validates registry consistency.
+- `check:openui` regenerates/validates the OpenUI contract (see [openui](packages--web-design--openui)).
+- `check:message-identities` and `check:agent-plan-contract` guard chat message-turn identity and agent-plan presentation contracts.
 
 ```mermaid
-graph TD
-    App[web/app routes + lib/pi hooks] -->|composes| FleetPi[fleet-pi: sidebar, chat, panels, layout]
-    FleetPi -->|extends| Agents[agents: message turns, input bar]
-    FleetPi -->|extends| Motion[motion: animated-sidebar, file-tree]
-    Agents -->|dispatches| Tools[agents/tools: registry + cards]
-    Agents -->|dispatches| OpenUI[openui: renderer + library]
-    OpenUI -->|validates via| Protocol[web/protocol: openui-artifact]
-    FleetPi -->|types only| Protocol
-    Agents -->|built on| Root[root primitives: button, dialog, tabs-subtle]
+graph LR
+    A["web/app routes and lib/pi"] -->|"imports subpaths"| B["@prime-agent/web-design"]
+    A -->|"imports types and schemas"| P["@prime-agent/web-protocol"]
+    B --> P
+    B --> C["src/components/ui<br/>base primitives"]
+    B --> R["src/components/registry<br/>beui + assistant-ui"]
+    B --> O["src/components/openui<br/>generative UI"]
+    B --> F["src/components/product/fleet-pi<br/>chat, panels, settings"]
+    C --> S["src/styles/globals.css<br/>Tailwind 4 + tokens"]
+    R --> C
+    O --> C
+    F --> C
+    F --> R
+    F --> O
 ```
 
-The layering is one-directional: `fleet-pi` composes `agents`, `motion`, `elements`, and root primitives; `agents` composes root primitives and `openui` (for inline text rendering); nothing below `fleet-pi` imports from it. The `component-contract-check.ts` script enforces that every file is imported somewhere, which keeps dead variants out of the tree.
+`web/app` consumes the package lazily where it matters: the settings dialog, tool renderer, and generative-text renderer are all `lazy()` chunk boundaries from `web/app/src/lib/pi/chat-workspace-shell.tsx` and `web/design/src/components/product/fleet-pi/chat/fleet-pi-agent-chat.tsx`, satisfying the eager-graph bundle contract enforced by `check-bundle-budget.mjs`.
 
 ## Integration points
 
-- **web/app**: `web/app/src/routes/index.tsx` mounts `FleetSessionSidebar`, `ChatWorkspaceLayout`, `RightPanelProvider`/`RightPanelShell`, `SettingsDialog`, and the Fleet chat from `web/app/src/lib/pi/chat-panel.tsx`. The app owns data (hooks under `web/app/src/lib/pi/`) and passes it down through the design package's props and contexts. See [web app](packages--web-app).
-- **web/protocol**: all wire types (`ChatMessage`, `ChatStatus`, `PrimeAgentSessionPresentation`, `QueueState`, provider/settings responses) and behavioral contracts (`OpenPanelActionSchema`, `validateAndNormalizeOpenUIHtmlArtifact`) come from `@prime-agent/web-protocol`. The design package writes generated files into it: `web/protocol/src/openui-signatures.ts` and `openui-schema.generated.json` (produced by `generate-openui-contract.ts`, consumed by the server-side OpenUI prompt).
-- **Upstream UI libraries**: `@openuidev/react-lang` + `@openuidev/react-ui` (generative UI runtime), `@assistant-ui/react` 0.15.x (dependency; primitives under elements), `@base-ui/react` + `shadcn` (root primitives), `motion` (animation), `recharts` (OpenUI charts), `streamdown`/`shiki` (markdown/code in `agents/markdown.tsx` and `code-block.tsx`), `@pierre/diffs` (diff rendering).
+- [Web app](packages--web-app) — the only consumer; wires `RightPanelProvider`, `ChatApp`/`FleetPiAgentChat`, `FleetSessionSidebar`, `SettingsDialog`, `MotionRuntime`, `Toaster`, and `NotFoundPage` from this package.
+- [Tool cards](packages--web-design--tool-cards) — the chat tool-card family owned here.
+- [Panels and settings](packages--web-design--panels-settings) — right-panel registry, launcher, and the settings dialog.
+- [OpenUI artifacts](features--openui-artifacts) — generative-UI rendering and HTML artifacts.
+- [Web protocol](packages--web-protocol) — supplies `chat-protocol`, `fleet-contract`, and the generated OpenUI schema consumed by the components here.
+- [Streaming chat](features--streaming-chat) — the chat surfaces that render mapped SSE events.
+- [Session presentation](features--session-presentation) — presentation types rendered by `AgentActivity`, `FleetReasoningPanel`, and the artifacts panel.
 
 ## Entry points for modification
 
-- Add a tool card: [tool cards](packages--web-design--tool-cards), section "Adding a tool card".
-- Add or change a right panel / settings section: [panels and settings](packages--web-design--panels-settings).
-- Add an OpenUI component available to the model: [OpenUI component system](packages--web-design--openui), section "Adding a component".
-- Add a shadcn primitive: `npx shadcn add` with `web/design/components.json` (aliases already point at this package; do not run installs at the repo root).
-- Change motion feel: adjust `lib/ease.ts` / `lib/springs.ts` tokens rather than per-component transitions.
+- Adding a base primitive: place it under `web/design/src/components/ui/`, export it through the `./components/ui/*` subpath (already wildcard), and use the shadcn CLI config in `web/design/components.json` when pulling from a registry.
+- Adding a product component: place it under `web/design/src/components/product/fleet-pi/`, add an explicit subpath export in `web/design/package.json` if consumed by `web/app`, and respect the lazy-chunk boundaries expected by the bundle contract.
+- Vendoring/updating registry code: update the tree under `web/design/src/components/registry/`, then update `web/design/component-sources.json` (status, checksum, notes) so the fork/patch provenance stays truthful.
+- Style/token changes: edit `web/design/src/styles/globals.css` (`@theme inline` tokens) or the surface token modules in `web/design/src/lib/`.
+- Contract failures: run the relevant `check:*` script from `web/design/package.json` and fix either the component or the fixture; the OpenUI contract is regenerated, not hand-edited.
 
 ## Key source files
 
-| File | Role |
+| File | Purpose |
 | --- | --- |
-| `web/design/package.json` | exports map, dependencies, check scripts |
-| `web/design/components.json` | shadcn CLI config |
-| `web/design/src/styles/globals.css` | Tailwind 4 theme and CSS imports |
-| `web/design/src/components/agents/message-turns.tsx` | turn grouping + element builder |
-| `web/design/src/components/agents/tools/tool-registry.ts` | tool metadata registry + MCP parsing |
-| `web/design/src/components/agents/tools/tool-renderer.tsx` | tool part dispatch |
-| `web/design/src/components/fleet-pi/session-sidebar.tsx` | Fleet session/project sidebar |
-| `web/design/src/components/fleet-pi/chat/fleet-pi-agent-chat.tsx` | Fleet chat surface |
-| `web/design/src/components/fleet-pi/layout/right-panel-registry.tsx` | right panel definitions |
-| `web/design/src/components/fleet-pi/pi/settings-dialog.tsx` | settings dialog shell |
-| `web/design/src/components/openui/openui-library.tsx` | OpenUI component registry |
-| `web/design/src/components/openui/openui-renderer.tsx` | segment renderer + actions |
-| `web/design/src/components/motion/animated-sidebar.tsx` | animated sidebar system |
-| `web/design/src/lib/canvas-utils.ts` | panel width + theme persistence |
-| `web/design/src/lib/workspace-path-nav.ts` | workspace path normalization |
-| `web/design/scripts/component-contract-check.ts` | dead-file / duplicate-name gate |
-| `web/design/scripts/openui-render-check.tsx` | OpenUI render harness |
-
-## Related
-
-- [Architecture](overview--architecture): where the design package sits in the browser layer
-- [Web app](packages--web-app): the host that composes these components
-- [Tool cards](packages--web-design--tool-cards), [Panels and settings](packages--web-design--panels-settings), [OpenUI component system](packages--web-design--openui)
-- [Tool cards UX](features--tool-cards), [OpenUI artifacts](features--openui-artifacts), [Session presentation](features--session-presentation)
-- [Tooling](how-to-contribute--tooling): the rendering contract checks in CI
+| `web/design/package.json` | Exports map, styling/runtime dependencies, and the `check:*` contract scripts. |
+| `web/design/components.json` | shadcn CLI config: `base-nova` style, `@beui` and `@assistant-ui` registries, lucide icons. |
+| `web/design/component-sources.json` | Provenance ledger for vendored registry trees (forked/patched, checksums, exceptions). |
+| `web/design/src/styles/globals.css` | Tailwind 4 entry, design tokens, dark variant, and `@source` scanning of `web/app`. |
+| `web/design/src/lib/surfaces.tsx` | Shared surface/interaction class tokens and label-swap primitives. |
+| `web/design/src/lib/ui-preferences.ts` | `UiPreferences` type, defaults, and localStorage read/write. |
+| `web/design/src/lib/pi/chat-helpers.ts` | `ChatModelOption`, thinking levels, chat modes, session-label helpers. |
+| `web/design/src/lib/layout-constants.ts` | Panel breakpoint (`CHAT_PANEL_BREAKPOINT_PX = 960`) and breakpoint-synced class strings. |
+| `web/design/src/lib/canvas-utils.ts` | Right-panel type alias, resizable-canvas width clamping/storage, theme preference handling. |
+| `web/design/src/lib/notify.ts` | Toast facade over `web/design/src/components/ui/toast.tsx`. |

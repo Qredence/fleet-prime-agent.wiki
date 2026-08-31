@@ -1,100 +1,39 @@
 # Testing
 
-Active contributors: Mario Zechner, kt, Zachary BENSALEM, Armin Ronacher
+Active contributors: Mario Zechner, Zachary BENSALEM, kt
 
-What tests exist, how they run, and the rules that keep them deterministic. Verification commands that ship with `npm run check` are covered in [Development workflow](how-to-contribute--development-workflow); architecture-level conventions in [Patterns and conventions](how-to-contribute--patterns-and-conventions).
+## What `pnpm run check` covers
 
-## Frameworks
+`pnpm run check` chains five gates, in order: `check:runtime` (runtime manifest cross-checks), `biome check --write --error-on-warnings .` (lint plus formatting), `check:installer` (static checks on `install.sh`), `check:rendering` (web-design rendering contracts: message identities, OpenUI, components, agent plan contract, registries), and `check:web` (`tsc --noEmit` in every package that declares it). It does **not** run tests — tests are CI's `Test (web)` job and your responsibility for changed behavior. `AGENTS.md` forbids agents from running `pnpm run dev:web`, `pnpm run build`, and `pnpm test`; run specific vitest files only when instructed.
 
-- **Vitest 4** everywhere in the `web/` workspace. `web/server` runs in a `node` environment (`web/server/vitest.config.ts`, includes `src/**/*.{test,spec}.ts`). `web/app` runs in `happy-dom` with `@vitejs/plugin-react`, tsconfig path aliases, and v8 coverage (`web/app/vitest.config.ts`, includes `.ts` and `.tsx`).
-- **Playwright** for e2e smoke in `web/app/playwright/` (`web/app/playwright.config.ts`): a single Chromium project, `workers: 1`, `fullyParallel: false`, base URL `http://127.0.0.1:3000` (override with `PLAYWRIGHT_BASE_URL`), 2 retries and `forbidOnly` in CI. The `webServer` block boots `pnpm run dev` if nothing is listening, and reuses an existing dev server outside CI.
+## Unit tests (vitest, per package)
 
-## Inventory
+Run from the package root:
 
-### `web/server` — 25 files in `web/server/src/__tests__/`
+- `pnpm --filter @prime-agent/web run test` — client tests under happy-dom.
+- `pnpm --filter @prime-agent/web-server run test` — server adapter tests.
+- `pnpm exec vitest run src/__tests__/specific.test.ts` — a single file, executed from the relevant package root (e.g. `cd web/server` first).
+- `pnpm run test:web` at the root aggregates every package's `test` script; this is what CI runs.
 
-The adapter test bed. Highlights:
+The rule from `AGENTS.md`: if you create or modify a test file, you must run that file and iterate — fixing the test or the implementation — until it passes.
 
-| File | What it covers |
-| --- | --- |
-| `event-mapper.test.ts` | The adapter parity suite: ~53k characters mapping upstream `AgentConnectionEvent` / `AgentSessionEvent` streams to `ChatStreamEvent` frames, including the controlled `reasoning-summary-v1` behavior and cold-hydration regressions. This is the ledger behind `web/docs/architecture/fleet-adapter-contract-v1.md`. |
-| `prime-bridge.test.ts` | Bridge lifecycle: session create/resume/switch, dispatch to listeners and ring buffers, `PRIME_BRIDGE_DEBUG` traces, kernel gate state. |
-| `daemon-runtime.test.ts` | Daemon probing and startup: protocol identity matching (`DAEMON_PROTOCOL_NAME@VERSION`), incompatible-daemon rejection, socket lease behavior. |
-| `fleet-contract.test.ts` | Wire contract: `FleetErrorEnvelope` codes, attachment limits from `web/protocol/src/fleet-contract.ts`. |
-| Handler tests | `chat.test.ts`, `chat-start-id.test.ts`, `chat-attachments-handler.test.ts`, `chat-providers*.test.ts`, `chat-settings-handler.test.ts`, `chat-models-discover.test.ts`, `workspace-*.test.ts` (browse, file, root, tree), `session-list-handlers.test.ts`. |
-| Support tests | `sse-replay.test.ts` (ring buffer overflow → `resync-required`), `pending-dialogs.test.ts` (60s dialog timeout), `openui-artifact.test.ts` (sanitizer + CSP), `managed-attachments.test.ts`, `project-registry.test.ts`, `custom-provider-store.test.ts`, `session-manager.test.ts`, `prime-config.test.ts`. |
+## Deterministic web-server test doubles
 
-### `web/app` — 20 files in `web/app/src/lib/pi/`
+Adapter tests use the web-server's deterministic test doubles. No real provider APIs, no real API keys, no paid tokens. The mechanism is `web/server/src/in-process-test-connection.ts`, an explicit test adapter that builds a real-but-hermetic `AgentSession` — temporary agent dir, telemetry disabled, kernel prewarm stubbed — behind the same `WebAgentConnection` contract production sessions use. `PrimeBridge` tests (`web/server/src/__tests__/prime-bridge.test.ts`) inject it via `connectionFactory`, so bridge behavior is exercised without a user daemon or any provider call.
 
-Browser-side state and hooks: `chat-stream-state.test.ts` (the NDJSON reducer, including capability fallback and terminal sanitization), `use-pi-chat-messaging.test.tsx`, `use-chat-view.test.ts`, `slash-commands.test.ts`, `plan-parser.test.ts` / `plan-state.test.ts` / `plan-presentation.test.ts`, `chat-queries.test.tsx`, `chat-helpers.test.ts`, `chat-runtime-url.test.ts`, `pending-attachment-lifecycle.test.ts`, `prime-agent-artifacts.test.ts`, `session-sidebar.test.tsx` / `session-sidebar-model.test.ts`, `workspace-panel.test.tsx`, `workspace-suggestions.test.ts`, `beui-tool-normalizer.test.ts`, `session-insights-panel.test.tsx`, plus regression suites (`react-doctor-regressions.test.tsx`, `review-regressions.test.tsx`).
+## Playwright smoke specs
 
-### `web/design` — contract checks without a browser
+`web/app/playwright/` holds Chromium smoke specs — `smoke.spec.ts` and `workspace-file-tree.spec.ts` — driven by `web/app/playwright.config.ts`: single worker, non-parallel, dev server auto-started on `127.0.0.1:3000` (an already-running server is reused), retries only on CI, trace and screenshots on failure. Run them with `pnpm run test:e2e` from `web/app`. They are not part of CI's `Test (web)` job, which runs vitest only.
 
-`web/design/scripts/` holds render-contract checks driven by `tsx` and `happy-dom` (no Playwright). They run via the design package's `check:*` scripts and are part of `npm run check:rendering` at the root:
+## QA skill suites
 
-| Script | Package script |
-| --- | --- |
-| `message-turn-identity-check.tsx` | `check:message-identities` |
-| `openui-render-check.tsx` (+ `generate-openui-contract.ts`) | `check:openui` |
-| `component-contract-check.ts` | `check:components` |
-| `agent-plan-contract-check.ts` | `check:agent-plan-contract` |
+`.factory/skills/` ships functional QA for the running app: `qa` (orchestrator), plus `qa-web-app`, `qa-cli`, and `qa-tui` sub-skills. The orchestrator analyzes the git diff, loads only the sub-skills for affected apps, and drives:
 
-`check:rendering` at the root runs `check:message-identities` and `check:openui`; the workspace script `check:rendering` in `web/package.json` additionally runs `check:components` and `check:agent-plan-contract`.
+- **qa-web-app** — the web app through agent-browser against `localhost:3000`. This repo has no preview deployments, so the dev server is started from the checked-out code (`pnpm --filter @prime-agent/web dev`) and polled until `GET /api/health` responds.
+- **qa-cli / qa-tui** — the terminal surfaces through tuistory, operated via the `droid-control` skill.
 
-### e2e smoke
+QA is interactive/manual verification only: it never runs vitest, lint, typecheck, or Playwright suites (those are CI's job), requires at least one negative or boundary test per affected app, captures text snapshots, screenshots, and WebM video evidence, and writes a standardized report to `qa-results/report.md`. Docs- or config-only diffs report `INCONCLUSIVE` and run no flows.
 
-- `web/app/playwright/smoke.spec.ts` — chat shell boots, composer accepts input, submitting a message fires `POST /api/chat` or degrades to an error toast when CI has no kernel.
-- `web/app/playwright/workspace-file-tree.spec.ts` — workspace file tree rendering.
+## TUI testing in tmux
 
-These are not part of `npm run check` or CI's default gate; run them locally with `pnpm --dir web --filter @prime-agent/web exec playwright test` or `cd web/app && pnpm exec playwright test` (`test:e2e` script).
-
-## Test doubles: no real providers
-
-`AGENTS.md` requires the web server's deterministic test doubles for adapter tests: never real provider APIs, real API keys, or paid tokens.
-
-- `web/server/src/connection-runtime.ts` — `runtimeHostFor(session)` wraps a real `AgentSession` in a no-op `AgentSessionRuntime`, so `InProcessAgentConnection` can be exercised without the runtime factory.
-- `web/server/src/in-process-test-connection.ts` — `createInProcessTestAgentConnection` builds an in-process session (auth storage, session services, telemetry disabled) without starting a user daemon or hitting a provider.
-- `web/server/src/singleton.ts` — `setBridgeForTests` / `resetBridgeForTests` swap the `globalThis`-pinned `PrimeBridge` instance per test.
-- `web/server/src/__tests__/prime-bridge.test.ts` passes a stub `connectionFactory` so bridge tests never touch a live daemon.
-
-Provider-facing handlers are tested against these doubles or against fixture registries (`web/server/src/custom-provider-store.ts` writes models.json state into a temp directory in tests).
-
-## How to run
-
-Run tests from the package root, not the repo root:
-
-```bash
-# One file
-cd web/server && pnpm exec vitest run src/__tests__/prime-bridge.test.ts
-cd web/app && pnpm exec vitest run src/lib/pi/chat-stream-state.test.ts
-
-# Watch mode
-cd web/server && pnpm exec vitest
-
-# All tests in a workspace
-pnpm --dir web --filter @prime-agent/web-server test
-pnpm --dir web --filter @prime-agent/web test
-
-# Everything web
-npm run test:web        # root convenience: pnpm --dir web test
-npm run test            # same thing
-
-# e2e smoke (needs Chromium: pnpm --dir web --filter @prime-agent/web exec playwright install)
-cd web/app && pnpm exec playwright test
-```
-
-There are no root-level unit tests; the root `test` script delegates to the web workspace. CI runs `web/app` and `web/server` as separate jobs with junit output (see [Development workflow](how-to-contribute--development-workflow)).
-
-## Rules from `AGENTS.md`
-
-- If you create or modify a test file, you MUST run that test file and iterate until it passes.
-- When writing tests, run them, identify issues in either the test or implementation, and iterate until fixed.
-- `npm run check` does not run tests; run them explicitly.
-- Use the deterministic test doubles above. Do not use real provider APIs, real API keys, or paid tokens.
-
-## See also
-
-- [Patterns and conventions](how-to-contribute--patterns-and-conventions) — testing conventions and contract-test rationale
-- [Debugging](how-to-contribute--debugging) — for failures that are not test failures
-- [Web API](api--web-api) — endpoints the handler tests exercise
-- [Streaming chat](features--streaming-chat) — the reducer and mapper under test
+For driving Prime Agent's interactive mode in a controlled terminal, follow `docs/guides/tmux-testing.md`: create a dedicated session (`tmux new-session -d -s prime-agent-test -x 80 -y 24`), start the CLI, interact with `tmux send-keys`, capture with `tmux capture-pane -t prime-agent-test -p`, and clean up with `tmux kill-session`. One caution the guide is explicit about: you are often running inside a tmux session yourself, so never kill sessions blindly.

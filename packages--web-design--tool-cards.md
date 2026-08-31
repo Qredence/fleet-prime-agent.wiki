@@ -1,153 +1,80 @@
 # Tool cards
 
-Active contributors: Zachary BENSALEM
+**Active contributors:** Zachary BENSALEM
 
 ## Purpose
 
-Tool calls arrive in assistant messages as parts typed `tool-<Name>`. This page covers the registry and dispatch machinery that turns those parts into cards: the two-layer dispatch in `web/design` (payload-first BEUI normalizer, then the specialized/registry fallback), the metadata registry for one-line cards, MCP tool parsing, and the nested sub-agent grouping. User-facing behavior of individual cards (what expands, what shows elapsed time, copy actions) is covered in [tool cards UX](features--tool-cards); this page is about how a part gets routed.
-
-## Directory layout
-
-```
-src/components/agents/tools/
-  tool-registry.ts       toolRegistry metadata + parseMcpToolType
-  tool-renderer.tsx      ToolRenderer: specialized switch -> MCP -> custom -> registry -> fallback
-  generic-tool.tsx       one-line icon/title/subtitle row (used by registry entries)
-  tool-group.tsx         collapsible group card for Task/Agent with nested children
-  tool-row-base.tsx      shared row layout for nested tool lists
-  bash-tool.tsx          command + output card
-  edit-tool.tsx          edit/write card with @pierre/diffs rendering
-  ipython-tool.tsx       cell + kernel output card
-  plan-tool.tsx          plan card (approval-aware)
-  todo-tool.tsx          todo list card
-  search-tool.tsx        shared card for WebSearch/Grep/Glob
-  thinking-tool.tsx      reasoning card
-  mcp-tool.tsx           MCP server tool card + unwrapMcpOutput
-  tool-approval-footer.tsx  inline approve/reject footer
-src/components/fleet-pi/chat/
-  fleet-pi-tool-renderer.tsx  dispatch entry point used by the Fleet chat
-  beui-tool-normalizer.ts     normalizeFleetToolPart: raw part -> NormalizedFleetToolPart
-  beui-tool-renderer.tsx      BeuiToolRenderer: payload-first cards with fallback
-```
-
-## How it works
-
-### The dispatch chain
-
-`buildAssistantElements` in `message-turns.tsx` emits one `<ToolRendererComponent>` per tool part (after grouping nested sub-agent children; see below). The Fleet chat passes `FleetPiToolRenderer`, which runs a two-stage dispatch:
-
-1. `tool-Thinking` and `tool-FleetReasoning` parts render nothing here; the Fleet chat extracts reasoning separately into `FleetReasoningPanel`.
-2. Every other `tool-*` part first goes to `BeuiToolRenderer` with the legacy `ToolRenderer` pre-rendered as its `fallback` prop.
-3. `BeuiToolRenderer` calls `normalizeFleetToolPart(part, chatStatus)`. If normalization yields a `detail` payload, it renders a rich card; otherwise it returns the fallback.
-
-```mermaid
-graph TD
-    A[tool part] --> B{FleetPiToolRenderer}
-    B -->|tool-Thinking / FleetReasoning| Skip[render nothing]
-    B -->|any other tool-*| C[BeuiToolRenderer]
-    C -->|normalizer yields detail| D[rich card: ToolResult / TodoList / FileDiff / Citations / ImageGeneration / FleetAgentPlan]
-    C -->|no detail| E[ToolRenderer fallback]
-    E -->|Bash IPython Edit Write WebSearch Grep Glob PlanWrite TodoWrite Question Task Agent Thinking| F[specialized components]
-    E -->|mcp prefix or builtin MCP names| G[McpTool or custom renderer]
-    E -->|registered partType| H[GenericTool from toolRegistry]
-    E -->|unknown| I[GenericTool with raw tool name]
-```
-
-The fallback stage is the classic `agents/tools/tool-renderer.tsx` switch:
-
-- Specialized components: `tool-Bash` → `BashTool`, `tool-IPython` → `IpythonTool`, `tool-Edit`/`tool-Write` → `EditTool`, `tool-WebSearch`/`tool-Grep`/`tool-Glob` → `SearchTool`, `tool-PlanWrite` → `PlanTool`, `tool-TodoWrite` → `TodoTool`, `tool-Question` → `QuestionTool`, `tool-Task`/`tool-Agent` → `ToolGroup`.
-- MCP: `parseMcpToolType` recognizes the `tool-mcp__<server>__<name>` prefix and four builtin names (`ListMcpResources`, `ReadMcpResource` and their `*Tool` aliases). If the host passed a `toolRenderers` map with a matching name, that custom renderer wins; otherwise `McpTool` renders a generic MCP card. `unwrapMcpOutput` unwraps the MCP content envelope before display.
-- Custom renderers for plain `tool-*` names: the `toolRenderers` record (typed `Record<string, ComponentType<CustomToolRendererProps>>`) is consulted for non-MCP parts too. In the current Fleet wiring `PI_TOOL_RENDERERS` is an empty table kept for type compatibility; host-provided renderers plug in through `FleetPiAgentChat`'s `toolRenderers` prop.
-- Registry: `toolRegistry[partType]` supplies `icon`, `title(part)`, `subtitle(part)`, and `variant` ("simple" or "collapsible"); `GenericTool` renders the one-line row with pending/error state from `getToolStatus(part, chatStatus)`.
-- Final fallback: strip the `tool-` prefix and show "Running <name>" or "<name>".
-
-Custom renderers receive a normalized `status` derived by `deriveToolStatus`: `input-streaming` → `streaming`, `output-available` → `success`, `output-error` → `error`, otherwise pending-ness from the chat status.
-
-### The BEUI normalizer
-
-`normalizeFleetToolPart` in `beui-tool-normalizer.ts` is a payload-first projection. It tolerates the shape variance the wire protocol actually produces: `input` or `args` (objects or JSON strings), `output` or `result`, plus an optional nested `details` record. Steps:
-
-- `summarizeOutput` flattens `output.details` into the output record and extracts `stdout`/`stderr` (with snake/camel aliases), `error`, `durationMs`, `kernelRestarted`, and whether the payload is structured.
-- `resultStatus` maps part state to `ToolResultStatus` (`running`, `success`, `error`, `cancelled`), using the chat status to decide whether an unfinished part is still running or was interrupted.
-- A `detail` is then chosen by kind, in priority order:
-  1. `todo` — tool name contains "todo"/"plan" and items were found (input `todos`, or `plan.todos/items`, or output variants).
-  2. `citations` — search-like names with `results`/`sources`/`citations` arrays; unsafe URLs are dropped via `isSafeExternalUrl`.
-  3. `image` — image/generation-like names with a `url` in the output.
-  4. `diff` — edit/write/patch-like names with a `diff`/`patch` string; `parseDiffLines` splits it into added/removed/context rows.
-  5. `output` — anything with a command, non-empty output content, an approval record, or metadata; sections are laid out as labeled `stdout`/`stderr`/`result`/`error` blocks with a language guess (`bash`, `python`, `json`, `text`).
-- Parts without any of these (for example a plain `tool-Read` row) return no `detail`, so the fallback chain renders the registry one-liner.
-
-`BeuiToolRenderer` maps kinds to presentational components: `TodoList`, `Citations`, `ImageGeneration`, `FileDiff`, and `ToolResult` with `ToolResultOutput` sections and an inline `ToolApproval` when the payload carries an `approval` record. Two carve-outs: `tool-Question` always falls back to the specialized question card, and `tool-PlanWrite` with a `pendingDecision` keeps the fallback `PlanTool` because that renderer owns the Execute/Stay/Refine controls. `tool-PlanWrite` in executing state renders `FleetAgentPlan` instead.
-
-### The metadata registry
-
-`toolRegistry` in `tool-registry.ts` is a `Record<string, ToolMeta>` of roughly twenty entries covering the engine's built-in tools: `Task`/`Agent`, `Skill`, `Grep`, `Glob`, `Read`, `Edit`, `Write`, `Bash`, `IPython`, `WebFetch`, `WebSearch`, `TodoWrite`, `PlanWrite`, `ExitPlanMode`, `NotebookEdit`, `BashOutput`, `KillShell`, `cloning`, `Thinking`. Each entry computes a title and subtitle from the part; pending vs done phrasing comes from checking `part.state` against `output-available`/`output-error`. `getDisplayPath` strips sandbox prefixes (via `lib/workspace-path-nav.ts`) and truncates absolute paths at known root indicators (`apps`, `packages`, `src`, …) so subtitles stay short.
-
-### Nested sub-agent grouping
-
-`buildAssistantElements` (in `agents/message-turns.tsx`) pre-groups before dispatch:
-
-- Collects all `tool-Task`/`tool-Agent` parts with a string `toolCallId`.
-- Any other tool part whose `toolCallId` matches `parent:child` where `parent` is a collected Task/Agent id is attached to that parent's `nestedTools` list and skipped as a top-level element.
-- `tool-TaskOutput` parts are dropped entirely (their content is folded into the group).
-
-`ToolGroup` renders the parent card. While pending it auto-expands after 60ms, reveals nested rows one per 450ms with a running count summary (files/searches/commands), and collapses on completion. `summarizeNestedTools` produces the completion subtitle, and elapsed time comes from `callProviderMetadata.custom.startedAt` or `part.startedAt`.
-
-### Element identity
-
-React keys for tool elements come from `getAssistantToolElementKey`:
-
-- A non-empty `toolCallId` is authoritative: key is `tool-call:<id>`.
-- Unkeyed fragments get `unkeyed-tool:<messageId>:<type>:<occurrence>`, a disjoint namespace. This assumes the protocol only appends fragments; reordering unkeyed fragments is unsupported.
-
-`scripts/message-turn-identity-check.tsx` asserts these rules (plus unique keys across a synthetic mixed part list) and runs in `npm run check:rendering`. See [tooling](how-to-contribute--tooling).
+Tool cards are how a running agent's tool calls appear in the chat transcript: collapsible rows that stream arguments, show live output, and resolve to a final status. This page covers the component family in `web/design/src/components/product/fleet-pi/chat/` and the beui card primitives they compose from `web/design/src/components/registry/beui/agents/`. The feature-level behavior (which tools exist, what the server sends) is described in [tool cards feature](features--tool-cards); this page is about the rendering machinery.
 
 ## Key abstractions
 
-| Abstraction | File | Notes |
-| --- | --- | --- |
-| `ToolMeta` | `agents/tools/tool-registry.ts` | icon + title/subtitle functions + variant, keyed by part type |
-| `parseMcpToolType` | `agents/tools/tool-registry.ts` | `tool-mcp__server__name` prefix parsing + builtin MCP table |
-| `ToolRenderer` | `agents/tools/tool-renderer.tsx` | memoized fallback dispatch; takes optional `toolRenderers` overrides |
-| `NormalizedFleetToolPart` / `FleetToolDetail` | `fleet-pi/chat/beui-tool-normalizer.ts` | payload-first projection; detail kinds: output, diff, todo, citations, image |
-| `FleetPiToolRenderer` | `fleet-pi/chat/fleet-pi-tool-renderer.tsx` | dispatch entry point for the Fleet chat |
-| `ToolGroup` | `agents/tools/tool-group.tsx` | nested sub-agent card with streaming reveal |
-| `CustomToolRendererProps` | `agents/types.ts` | host override contract: name, input, output, status |
+- `FleetPiToolRenderer` (`web/design/src/components/product/fleet-pi/chat/fleet-pi-tool-renderer.tsx`) — the single entry point wired into the chat; routes every `tool-*` message part through the BEUI presentation layer with a fallback to the specialized dispatchers.
+- `BeuiToolRenderer` (`web/design/src/components/product/fleet-pi/chat/beui-tool-renderer.tsx`) — renders a normalized tool part as a card: `ToolResult`, `TodoList`, `FleetAgentPlan`, `Citations`, `ImageGeneration`, or `FileDiff`.
+- `normalizeFleetToolPart` (`web/design/src/components/product/fleet-pi/chat/beui-tool-normalizer.ts`) — turns a raw chat-protocol tool part into a `NormalizedFleetToolPart` (name, status, input, output summary, metadata, approval, and a `FleetToolDetail`).
+- `ToolResult` / `ToolResultOutput` (`web/design/src/components/registry/beui/agents/tool-result.tsx`) — the collapsible card shell with `ToolResultStatus` (`running | success | error | cancelled`), copy/retry actions, and an auto-scrolling log viewport.
+- `ToolRenderer` (`web/design/src/components/registry/beui/agents/tools/tool-renderer.tsx`) — the fallback dispatcher with per-tool components: `BashTool`, `IpythonTool`, `EditTool`, `SearchTool`, `PlanTool`, `TodoTool`, `QuestionTool`, `ToolGroup` (for `tool-Task`/`tool-Agent`), `ThinkingTool`, `McpTool`, and `GenericTool`.
+- `PI_TOOL_RENDERERS` (`web/design/src/components/product/fleet-pi/pi/tool-renderers.tsx`) — the empty custom-renderer table kept for the chat shell's wiring; prime-agent's native tool surface (ipython/edit/bash) is owned by the specialized components instead.
+- `getToolStatus` / `toolRegistry` (`web/design/src/components/registry/beui/agents/tools/tool-registry.ts`, `utils/format-tool.ts`) — registry metadata and pending/error derivation for generic tools.
+
+## How it works
+
+A `ChatMessage` part with `type: "tool-<Name>"` carries `state` (`input-streaming`, `output-available`, `output-error`, `cancelled`…), `input`/`args`, `output`/`result`, and `toolCallId`. `FleetPiAgentChat` (`web/design/src/components/product/fleet-pi/chat/fleet-pi-agent-chat.tsx`) filters out reasoning parts, normalizes tool parts, and builds elements via `buildAssistantElements` (`web/design/src/components/registry/beui/agents/message-turns.tsx`) with `FleetPiToolRenderer` as the tool renderer and `FleetGenerativeTextRenderer` for text. `FleetPiToolRenderer` itself is a lazy chunk (a deliberate bundle boundary) and returns `null` for `tool-Thinking`/`tool-FleetReasoning`.
+
+`normalizeFleetToolPart` is tolerant by design: `input` may arrive under `input` or `args` (as object or JSON string), output under `output` or `result`, and the output summary recognizes stdout/stderr aliases (`standardOutput`, `standard_error`), error aliases (`errorMessage`, `evalue`), duration (`durationMs`/`duration`), and `kernelRestarted`. Status derivation maps part state plus the chat status onto the card status: streaming input counts as `running` only while the chat is streaming, otherwise `cancelled`; `output-available`/`complete`/`success` map to `success`; `output-error`, an `error` field, or `cancelled`/`aborted` map to `error`/`cancelled`.
+
+From the summary the normalizer picks a detail kind, checked in this order:
+
+1. `todo` — when the tool name contains `todo` or `plan` and plan items exist (status mapped `in_progress` → `in-progress`, etc.).
+2. `citations` — names containing `search`, `web`, `source`, or `citation`, with URLs validated through `isSafeExternalUrl`.
+3. `image` — names containing `image` or `generat` with a URL in the output.
+4. `diff` — names containing `edit`, `write`, or `patch` with a unified diff/patch; lines parsed by `parseDiffLines` into added/removed/context.
+5. `output` — the default: labeled sections (`stdout`, `stderr`, `result`, `error`, `output`), an optional source block from the input's `command`/`cmd`/`code`/`script` (language inferred: `bash`/`shell` → bash, `python` → python with `%%bash` detection, JSON when structured), and metadata such as duration or kernel restarts.
+
+`BeuiToolRenderer` maps each detail kind to its card: `TodoList` for plans (or the animated `FleetAgentPlan` presentation when a `PlanWrite` call is executing — and it deliberately keeps the fallback `PlanTool` renderer when `pendingDecision` is set so the Execute/Stay/Refine controls survive), `Citations`, `ImageGeneration`, `FileDiff`, and otherwise `ToolResult` with `ToolResultOutput` sections, a `CodeBlock` source block (status `streaming` while running), and a `ToolApproval` footer when the part carries an approval record ("Fleet Prime permission"). The `question` tool is always delegated to the fallback so its interactive UI stays intact.
+
+```mermaid
+graph TD
+    P["ChatMessage part<br/>type tool-Name"] --> FPR["FleetPiToolRenderer<br/>lazy chunk"]
+    FPR -->|"tool-Thinking / tool-FleetReasoning"| N["null"]
+    FPR -->|"tool-*"| BTR["BeuiToolRenderer"]
+    BTR --> NRM["normalizeFleetToolPart<br/>beui-tool-normalizer.ts"]
+    NRM -->|"detail todo"| TL["TodoList / FleetAgentPlan"]
+    NRM -->|"detail citations"| CIT["Citations"]
+    NRM -->|"detail image"| IMG["ImageGeneration"]
+    NRM -->|"detail diff"| FD["FileDiff"]
+    NRM -->|"detail output"| TR["ToolResult + ToolResultOutput<br/>+ CodeBlock + ToolApproval"]
+    BTR -->|"no detail / question /<br/>planwrite pendingDecision"| FB["ToolRenderer fallback<br/>tools/tool-renderer.tsx"]
+    FB --> BT["BashTool · IpythonTool · EditTool<br/>SearchTool · PlanTool · TodoTool<br/>QuestionTool · ToolGroup · McpTool"]
+    FB --> GT["GenericTool<br/>tool-registry + name fallback"]
+```
+
+The `ToolResult` shell owns the streaming UX: it auto-opens when a new run starts, collapses on completion when `collapseOnComplete` is set (Fleet passes `false` to keep cards open), auto-scrolls the log viewport to the bottom on every frame while `running`, exposes copy (from `copyText`) and retry actions, announces state via `aria-busy` and a `role="log"` viewport, and animates title/meta/status swaps with `ActionSwapRollText`.
 
 ## Integration points
 
-- `buildAssistantElements` in `agents/message-turns.tsx` decides keying, grouping, and suppression; dispatchers only see one part at a time.
-- `getToolStatus` in `agents/utils/format-tool.ts` interprets part `state` against the chat status; both dispatch layers use it.
-- `normalizeAssistantToolParts` in `agents/utils/tool-part-normalizer.ts` parses stringified JSON in `input`/`output`/`result` before any renderer sees the parts.
-- The app layer can inject custom renderers through `FleetPiAgentChat`'s `toolRenderers` prop (currently `PI_TOOL_RENDERERS`, an empty table kept for wiring compatibility).
-- Event mapping on the server decides which part types exist at all; see [architecture](overview--architecture) and the adapter contract in `web/docs/architecture/fleet-adapter-contract-v1.md`.
+- [Tool cards feature](features--tool-cards) — the tool set and server-side behavior behind these cards.
+- [Streaming chat](features--streaming-chat) — how tool parts arrive as mapped SSE events in `ChatMessage.parts`.
+- [Chat state](packages--web-app--chat-state) — the app-level state that feeds `chatStatus` into the renderers.
+- [Web design system](packages--web-design) — the `ui/` primitives and registry provenance these cards build on.
+- [OpenUI artifacts](features--openui-artifacts) — text parts are rendered by `FleetGenerativeTextRenderer`, which may emit generative UI instead of markdown.
+- [Managed kernels](features--managed-kernels) — IPython cards (source label "IPython", `%%bash` detection) surface managed-kernel runs, including the `kernel restarted` metadata.
 
 ## Entry points for modification
 
-- **Add a one-line card for a new engine tool**: add a `toolRegistry` entry in `web/design/src/components/agents/tools/tool-registry.ts`. No renderer code needed unless the card should expand.
-- **Add a specialized rich card**: create a component in `agents/tools/`, add a case to the switch in `tool-renderer.tsx`.
-- **Make the BEUI layer handle a new payload shape**: extend the kind detection in `normalizeFleetToolPart` (new `FleetToolDetail` kinds require a matching branch in `beui-tool-renderer.tsx`).
-- **Add a host-specific renderer**: register it in `PI_TOOL_RENDERERS` or pass it through `toolRenderers`; the renderer receives pre-derived `status`.
-- **Change grouping behavior**: `buildAssistantElements` (grouping/suppression) and `ToolGroup` (reveal timing, summaries).
-- After touching `message-turns.tsx` keying, run `pnpm --dir web --filter @prime-agent/web-design run check:message-identities`.
+- Changing how a specific tool renders as a card: adjust the detail-kind heuristics in `web/design/src/components/product/fleet-pi/chat/beui-tool-normalizer.ts` (name matching and output summary) — no component changes needed for pure display tweaks.
+- Adding a bespoke card for a named tool: add a component under `web/design/src/components/registry/beui/agents/tools/` and a `case` in `web/design/src/components/registry/beui/agents/tools/tool-renderer.tsx`, or register a custom renderer in a `toolRenderers` table (matched for MCP tools by parsed name and for plain `tool-*` parts by suffix).
+- Card shell behavior (collapse, copy, retry, aria): edit `web/design/src/components/registry/beui/agents/tool-result.tsx`; it is vendored beui code, so record changes in `web/design/component-sources.json`.
+- Plan/decision behavior: the `PlanWrite` special cases live in `web/design/src/components/product/fleet-pi/chat/beui-tool-renderer.tsx` — keep the `pendingDecision` fallback intact when touching it.
 
 ## Key source files
 
-| File | Role |
+| File | Purpose |
 | --- | --- |
-| `web/design/src/components/agents/tools/tool-registry.ts` | metadata registry, MCP parsing |
-| `web/design/src/components/agents/tools/tool-renderer.tsx` | fallback dispatch switch |
-| `web/design/src/components/agents/tools/tool-group.tsx` | nested sub-agent group card |
-| `web/design/src/components/fleet-pi/chat/fleet-pi-tool-renderer.tsx` | Fleet dispatch entry point |
-| `web/design/src/components/fleet-pi/chat/beui-tool-normalizer.ts` | payload normalization |
-| `web/design/src/components/fleet-pi/chat/beui-tool-renderer.tsx` | rich card mapping |
-| `web/design/src/components/agents/message-turns.tsx` | grouping + element keys |
-| `web/design/src/components/agents/utils/tool-part-normalizer.ts` | JSON-string part normalization |
-| `web/design/scripts/message-turn-identity-check.tsx` | key identity contract check |
-
-## Related
-
-- [Web design](packages--web-design) — package overview
-- [Tool cards UX](features--tool-cards) — user-facing card behavior
-- [Panels and settings](packages--web-design--panels-settings) — where tool outputs surface in the workspace/artifacts panels
-- [Tooling](how-to-contribute--tooling) — contract checks in CI
+| `web/design/src/components/product/fleet-pi/chat/fleet-pi-tool-renderer.tsx` | Entry renderer: BEUI first, reasoning parts suppressed, fallback wiring. |
+| `web/design/src/components/product/fleet-pi/chat/beui-tool-normalizer.ts` | Part → `NormalizedFleetToolPart`: status, output summary, detail kinds, diff/citation/todo parsing. |
+| `web/design/src/components/product/fleet-pi/chat/beui-tool-renderer.tsx` | Detail-kind → card mapping and the `PlanWrite` decision guard. |
+| `web/design/src/components/registry/beui/agents/tool-result.tsx` | Collapsible card shell: statuses, disclosure, copy/retry, auto-scroll, swap animations. |
+| `web/design/src/components/registry/beui/agents/tools/tool-renderer.tsx` | Fallback dispatcher for specialized tools, MCP tools, custom tables, and generic tools. |
+| `web/design/src/components/registry/beui/agents/tools/tool-registry.ts` | Registry metadata (`title`/`subtitle`) for known generic tools. |
+| `web/design/src/components/product/fleet-pi/pi/tool-renderers.tsx` | Empty `PI_TOOL_RENDERERS` table kept for the chat shell contract. |
+| `web/design/src/components/product/fleet-pi/chat/fleet-pi-agent-chat.tsx` | Composes turns, activity items, and element building around the tool renderer. |

@@ -1,255 +1,167 @@
-# HTTP handlers
+# HTTP handlers: the API surface
 
-Active contributors: Zachary BENSALEM
+## Active contributors
 
-`web/server/src/handlers/` contains 26 modules exporting
-`Request → Response` handler functions. They are process-agnostic: no
-framework, no globals beyond the shared singletons, and no direct
-`prime-agent` imports except for types and `SessionSummary` rows. `web/app`
-mounts each export under an `/api` route; the full endpoint table lives in
-the [web API reference](api--web-api). This page covers handler
-internals: what each one does and which support module it leans on.
+- Zachary BENSALEM
 
 ## Purpose
 
-- Parse and validate request bodies with zod schemas from
-  [web-protocol](packages--web-protocol) (shared with the browser).
-- Delegate session work to the [PrimeBridge](packages--web-server--prime-bridge) singleton
-  (`getBridge()`) and configuration work to `getPrimeConfig()` from
-  [prime-config](packages--web-server).
-- Produce JSON or streaming responses; surface failures as safe JSON errors.
+The 26 modules in `web/server/src/handlers/` are the entire REST + streaming surface between the browser and the bridge. Each module exports one or two `Request => Promise<Response>` functions, every body is validated with a zod schema from `@prime-agent/web-protocol/chat-protocol.zod` (or `fleet-contract`), and every function is wrapped in `wrapApiHandler` so failures become a JSON `FleetErrorEnvelope` instead of an HTML crash page.
 
-Every handler is wrapped in `wrapApiHandler`
-(`web/server/src/wrap-api-handler.ts`): thrown errors become
-`Response.json({ message })` with the error's numeric `status` preserved when
-it is 4xx/5xx (otherwise 500), and `safeErrorMessage` redacts absolute
-filesystem paths before any message reaches the browser.
+The handlers do not declare paths. Paths are assigned by TanStack Start file routes in `web/app/src/routes/api/`, which import the functions from `@prime-agent/web-server` — the authoritative wire contract is documented in [web API](api--web-api); this page is the handler-level map.
 
-## Handler inventory
+## Key abstractions
 
-### Turn and replay
+- `wrapApiHandler` / `chatErrorEnvelope` / `safeErrorMessage` — uniform error handling; daemon transport failures become `NETWORK_DISCONNECTED`, local filesystem paths are scrubbed from messages, and an error's `status` property (400/404/...) is honored.
+- `getBridge()` — every handler reaches [PrimeBridge](packages--web-server--prime-bridge) through the singleton.
+- `getPrimeConfig()` — settings, model registry, auth storage, and the project registry.
+- `cwdForRequest` — resolves `?projectId=` to a server-owned canonical cwd, defaulting to `getPrimeConfig().defaultCwd`.
+- `ChatRequestSchema`, `ChatNewRequestSchema`, `ChatSettingsUpdateRequestSchema`, `SessionIdSchema`, `ProjectIdSchema`, ... — request validation from [web-protocol](packages--web-protocol).
+- `chooseChatStartId` / `resolveChatStreamingBehavior` — helpers deciding whether a queued steer/follow-up continues the active assistant bubble or starts a fresh one.
+- `sessionStatus` — shared classifier (`running` / `failed` / `idle` / `interrupted`) used by session listings.
 
-| Handler export | File path | Behavior |
-| --- | --- | --- |
-| `handleChatPost` | `web/server/src/handlers/chat.ts` | `POST /api/chat`: validates `ChatRequestSchema`, resolves/validates upload attachments, builds the prompt with attachment context, then streams one turn as NDJSON frames |
-| `handleChatEventsGet` | `web/server/src/handlers/chat-events.ts` | `GET /api/chat/events?sessionId=`: SSE channel with ring-buffer replay and 15s heartbeats |
-| `handleChatAbortPost` | `web/server/src/handlers/chat-abort.ts` | Aborts a session; the bridge also cancels all pending dialogs |
-| `handleChatQuestionPost` | `web/server/src/handlers/chat-question.ts` | Answers a pending dialog by `toolCallId`; 404 when no longer active |
-| `handleChatNewPost` | `web/server/src/handlers/chat-new.ts` | Creates a session in a project (registering the default cwd as a project when needed), applies model/thinking, returns empty transcript + presentation |
-| `handleChatResumePost` | `web/server/src/handlers/chat-resume.ts` | Resumes by sessionId with optional projectId/openUI; returns messages, plan presentations, presentation |
-| `handleChatSessionGet` | `web/server/src/handlers/chat-session.ts` | One session + hydrated messages + plan presentations + presentation |
-| `handleChatSessionsGet` | `web/server/src/handlers/chat-sessions.ts` | Session picker list with project assignment and status |
-| `handleChatSessionRenamePatch` / `handleChatSessionDelete` | `web/server/src/handlers/chat-session-mutations.ts` | Rename (1-200 chars) and delete |
-| `handleChatCommandPost` | `web/server/src/handlers/chat-command.ts` | TUI-parity slash commands: session, name, context, system-prompt, export, reload, tree, fork, clone |
-| `handleChatCommandsGet` | `web/server/src/handlers/chat-commands.ts` | Command autocomplete: builtin list + skills/prompts/extensions from the cwd resource loader, with diagnostics |
+## How it works
 
-`handleChatPost` internals worth knowing:
+### Endpoint map
 
-- `chooseChatStartId` gives a queued steer/follow-up the active assistant
-  bubble id (`mapperState.currentMessageId` when `inRun` and the session is
-  streaming) and every normal send a fresh UUID, so deltas cannot replace an
-  older turn after an interrupted run.
-- The response is a `ReadableStream` of NDJSON. It subscribes with
-  `bridge.addEventListener`, writes a `start` frame carrying
-  `FLEET_ADAPTER_CAPABILITIES`, fires `bridge.prompt`, and closes on the
-  first terminal `done` (non-reset) or `error` frame. `done` frames get the
-  current presentation attached.
-- Backend session commands (`/compact`, `/refine`, `/goal`, `/autonomous`,
-  parsed by `web/server/src/session-commands.ts`) skip live relay: the POST
-  writes its own synthetic `done` frame whose text is derived from the
-  resulting presentation.
-- If the prompt settles without a terminal frame being seen (listener lost to
-  HMR or reconnect), the handler recovers from the canonical transcript via
-  `bridge.getMessages` instead of leaving the browser streaming forever.
-- Attachments: upload attachments are validated by
-  `web/server/src/managed-attachments.ts` (400/413 mapped through), images
-  become `ImageContent`, text/JSON files are inlined as `<attachment>`
-  blocks, other files become context markers; workspace attachments add a
-  `[Workspace attachment: ...]` marker.
+Methods and paths exactly as mounted in `web/app/src/routes/api/`:
 
-`handleChatEventsGet` internals:
+**Health**
 
-- Emits a `connected` frame with capabilities first, because the POST
-  `start` frame is never ring-buffered.
-- Replays from `Last-Event-ID` (header or `?lastEventId=`); when cursor 0 is
-  used (first-time client), only `tool-Question` frames whose dialog is still
-  pending are replayed (`shouldReplaySseEvent` in
-  `web/server/src/sse-replay.ts`); `normalizeSseReplayEvent` unwraps
-  pre-fix wrapped entries left across an HMR boundary.
-- Live updates flush the ring buffer forward under a listener; overflow with
-  a positive cursor emits `state: resync-required` so the client refetches
-  `/api/chat/session`.
+- `GET /api/health` — `handleHealthGet`: bridge kernel readiness for the request's cwd plus process uptime.
 
-### Models, providers, settings
+**Session and chat streaming**
 
-| Handler export | File path | Behavior |
-| --- | --- | --- |
-| `handleChatModelPost` | `web/server/src/handlers/chat-model.ts` | Sets the session model through the bridge (validates against `ModelRegistry`) |
-| `handleChatModelsGet` | `web/server/src/handlers/chat-models.ts` | Lists models (`scope=all|enabled`), auth availability, thinking levels, defaults from settings |
-| `handleChatModelsDiscoverPost` | `web/server/src/handlers/chat-models-discover.ts` | OCC-family `/v1/models` probe; discovered ids are persisted via `addCustomProviderModelIds` |
-| `handleChatProvidersGet` | `web/server/src/handlers/chat-providers.ts` | Provider catalog: builtins + custom + default OCC slot, with auth status and env-var hints |
-| `handleChatProvidersPost` | `web/server/src/handlers/chat-providers.ts` | Stores credentials for builtins; registers/updates custom + OCC instances in `models.json` and `auth.json` |
-| `handleChatProvidersDelete` | `web/server/src/handlers/chat-providers.ts` | Removes auth; also deletes the `models.json` entry for custom/OCC providers |
-| `handleChatProvidersOAuthPost` | `web/server/src/handlers/chat-providers-oauth.ts` | Start/poll/continue/cancel OAuth login flows |
-| `handleChatSettingsGet` / `handleChatSettingsPatch` | `web/server/src/handlers/chat-settings.ts` | Effective/project settings view and per-field `SettingsManager` writes |
+- `POST /api/chat` — `handleChatPost`: the turn stream (NDJSON, not SSE — see below).
+- `POST /api/chat/new` — `handleChatNewPost`: create a session in a project's cwd.
+- `POST /api/chat/resume` — `handleChatResumePost`: resume by `sessionId` (optionally forcing a `projectId`, which forks the session into that project when it differs).
+- `GET /api/chat/session` — `handleChatSessionGet`: eager-load messages, plan presentations, and presentation for a session.
+- `GET /api/chat/sessions` — `handleChatSessionsGet`: normalized session list, optional `?projectId=` filter.
+- `PATCH /api/chat/sessions` — `handleChatSessionRenamePatch`.
+- `DELETE /api/chat/sessions` — `handleChatSessionDelete`.
+- `POST /api/chat/abort` — `handleChatAbortPost`: abort the turn and cancel pending dialogs.
 
-Support modules:
+**SSE**
 
-- `web/server/src/custom-provider-store.ts` reads and rewrites
-  `~/.prime/agent/models.json` (tolerating `//` comments and trailing
-  commas). Upserts preserve fields the UI does not manage (compat,
-  modelOverrides, headers) and other providers; writes are
-  temp-file-then-rename. Secrets live in `auth.json` under an env-var
-  reference (`envVarNameForManagedProvider`), never inline in models.json.
-- `web/server/src/prime-provider-env-map.ts` mirrors the engine's private
-  provider→env-var map for the Settings UI labels; adding an upstream builtin
-  provider requires adding an entry here or the hint renders empty.
-- `chat-providers-oauth.ts` keeps login sessions in a module-level map with
-  16-minute TTLs, bridging the engine's callback-based
-  `authStorage.login(providerId, callbacks)` into pollable snapshots;
-  `onPrompt`/`onManualCodeInput` pause until the client posts a
-  `promptAnswer`.
+- `GET /api/chat/events` — `handleChatEventsGet`: the replay channel (below).
 
-### Presentations and attachments
+**Attachments and artifacts**
 
-| Handler export | File path | Behavior |
-| --- | --- | --- |
-| `handleChatOpenUIArtifactPut` | `web/server/src/handlers/chat-openui-artifact.ts` | Validates and stores an OpenUI HTML artifact as a durable presentation artifact |
-| `handleChatPlanPresentationPut` | `web/server/src/handlers/chat-plan-presentation.ts` | Upserts a plan presentation sidecar keyed to an assistant message |
-| `handleChatAttachmentsPost` | `web/server/src/handlers/chat-attachments.ts` | multipart upload into managed storage (8-at-a-time writes, rollback of siblings on failure) |
-| `handleChatAttachmentGet` | `web/server/src/handlers/chat-attachments.ts` | Streams one attachment back with nosniff + inline disposition |
-| `handleChatResourcesGet` | `web/server/src/handlers/chat-resources.ts` | Skills, prompts, extensions, themes, agents files, packages for a cwd |
+- `POST /api/chat/session` — `handleChatAttachmentsPost`: multipart upload, stored under `session-attachments/<sessionId>/` with the 25 MiB per-file / 100 MiB per-turn limits.
+- `GET /api/chat/session?attachmentId=...` — `handleChatAttachmentGet`: serves the stored bytes inline (the route file dispatches on the presence of `attachmentId`).
+- `PUT /api/chat/session` — `handleChatPlanPresentationPut`: upsert a plan presentation sidecar.
+- `PUT /api/chat/artifacts` — `handleChatOpenUIArtifactPut`: validate and normalize an OpenUI HTML artifact, then `upsertPresentationArtifact`.
 
-- OpenUI artifacts are sanitized in web-protocol
-  (`validateAndNormalizeOpenUIHtmlArtifact`, strict CSP, 1MB cap) before the
-  handler associates them with an assistant message. Association falls back
-  from exact id match to a stored-artifact match on `artifactIndex` +
-  clientMessageId to the last hydrated assistant message; a deterministic
-  artifact id (`stablePresentationId`) makes retries idempotent.
-- Plan presentations live in
-  `session-plan-presentations/<sessionId>/presentations.json`
-  (`web/server/src/managed-plan-presentations.ts`). Streamed run-scoped ids
-  never match hydrated `${sessionId}-mN` ids, so records carry a
-  `clientMessageId` for re-association; forks rewrite ids and drop records
-  beyond the sliced transcript.
-- Managed attachments live in `session-attachments/<sessionId>/` next to the
-  transcript store: UUID-named data file plus JSON metadata, containment
-  checks on every path, 25 MiB per file and 100 MiB per turn
-  (`web-protocol/fleet-contract` limits), byte-length verification on read,
-  and per-session cleanup on session delete.
+**Slash commands**
 
-### Projects and workspace
+- `POST /api/chat/command` — `handleChatCommandPost`: TUI-parity commands implemented server-side (`session`, `name`, `context`, `system-prompt`, `export`, `reload`, `tree`, `fork`, `clone`); unknown commands 404.
+- `GET /api/chat/commands` — `handleChatCommandsGet`: builtin list plus skill/prompt/extension commands from the resource loader.
 
-| Handler export | File path | Behavior |
-| --- | --- | --- |
-| `handleProjectsGet` | `web/server/src/handlers/projects.ts` | Projects with session counts + per-session project assignment and status |
-| `handleProjectsPost` | `web/server/src/handlers/projects.ts` | Registers a directory (path or browse token) as a project |
-| `handleProjectPatch` / `handleProjectDelete` | `web/server/src/handlers/projects.ts` | Rename / unregister (status flip, transcripts untouched) |
-| `handleProjectSessionFork` | `web/server/src/handlers/projects.ts` | Forks a session's history into another project via the bridge |
-| `handleProjectBrowseGet` | `web/server/src/handlers/projects.ts` | Directory picker over opaque, expiring browse tokens |
-| `handleWorkspaceTreeGet` | `web/server/src/handlers/workspace-tree.ts` | Bounded read-only file tree of the project root (label only; root stays server-owned) |
-| `handleWorkspaceFileGet` | `web/server/src/handlers/workspace-file.ts` | Single-file preview (1 MiB cap, binary detection, containment checks) |
-| `handleWorkspaceBrowseGet` | `web/server/src/handlers/workspace-browse.ts` | Gone (410); replaced by `/api/projects/browse` token flow |
+**Models and providers**
 
-Support modules:
+- `POST /api/chat/model` — `handleChatModelPost`.
+- `GET /api/chat/models` — `handleChatModelsGet`: registry models filtered by configured auth and enabled-model patterns, with thinking levels and defaults.
+- `POST /api/chat/models/discover` — `handleChatModelsDiscoverPost`: OpenAI-compatible `/v1/models` discovery for custom OCC-family providers (10s timeout, discovered ids merged into `models.json`).
+- `GET/POST/DELETE /api/chat/providers` — `handleChatProvidersGet/Post/Delete`: catalog + custom providers, credential storage in `AuthStorage`, custom registrations in `~/.prime/agent/models.json`.
+- `POST /api/chat/providers/oauth` — `handleChatProvidersOAuthPost`: start/poll/continue/cancel OAuth login flows with a 16-minute TTL.
 
-- `web/server/src/project-registry.ts` (`ProjectRegistry`) persists
-  `fleet-projects.json` in the agent dir: project records
-  (uuid `ProjectId`, canonical realpath, status active/unregistered), session
-  assignments, and directory tokens. Browse tokens are opaque UUIDs with a
-  10-minute TTL; listings cap at 200 directories and hide dot-entries.
-  Writes are chained temp-file-then-rename; persistence failures throw a
-  retryable user-facing error. The launch directory is auto-registered as
-  the initial project on first load.
-- `web/server/src/project-request.ts` resolves `?projectId=` to a canonical
-  cwd (defaulting to `getPrimeConfig().defaultCwd`) so handlers never trust a
-  client-supplied path as a root.
-- `web/server/src/workspace-root.ts` picks the default workspace root:
-  `PRIME_AGENT_WORKSPACE_ROOT` override, else the nearest `.git` ancestor of
-  the server cwd (because Vite runs from `web/app`).
-- `web/server/src/workspace-paths.ts` provides symlink-aware containment
-  (`resolveContainedWorkspacePath`) mirroring the CLI algorithm;
-  `workspace-tree.ts` bounds traversal (depth 10, 100 entries per dir,
-  common build dirs ignored) and `workspace-file.ts` caps reads at 1 MiB
-  returning `too-large`/`unsupported` statuses instead of content.
+**Questions**
 
-### Health
+- `POST /api/chat/question` — `handleChatQuestionPost`: answer a pending dialog; 404 when it is no longer active.
 
-`handleHealthGet` (`web/server/src/handlers/health.ts`) returns liveness,
-process uptime, and the kernel readiness snapshot for the requested project
-cwd (see the kernel gate in [PrimeBridge](packages--web-server--prime-bridge)).
+**Settings and resources**
 
-## Support modules used across handlers
+- `GET/PATCH /api/chat/settings` — `handleChatSettingsGet/Patch`: effective merged settings per cwd, patched through `SettingsManager` setters.
+- `GET /api/chat/resources` — `handleChatResourcesGet`: packages, skills, prompts, extensions, themes, agents files, and diagnostics.
 
-| Name | File path | Description |
-| --- | --- | --- |
-| `getBridge` / `setBridgeForTests` | `web/server/src/singleton.ts` | `globalThis`-pinned bridge access |
-| `getPrimeConfig` | `web/server/src/prime-config.ts` | Auth, models, settings, resource loaders, project registry; recreates itself when an HMR-stale singleton lacks new methods |
-| `wrapApiHandler` / `safeErrorMessage` | `web/server/src/wrap-api-handler.ts` | Uniform error handling with path redaction |
-| `normalizeSessionListRow` | `web/server/src/session-list.ts` | Normalizes `SessionInfo` vs `SessionSummary` shapes across HMR boundaries |
-| `sessionStatus` | `web/server/src/handlers/projects.ts` | running/failed/idle/interrupted from summary fields + live bridge state |
+**Projects**
 
-## How a turn flows through the handler layer
+- `GET /api/projects` — `handleProjectsGet`: projects with live session counts and the full session list.
+- `POST /api/projects` — `handleProjectsPost`: register by absolute path or directory token (201).
+- `PATCH /api/projects?projectId=` — `handleProjectPatch`: rename.
+- `DELETE /api/projects?projectId=` — `handleProjectDelete`: unregister (soft).
+- `GET /api/projects/browse` — `handleProjectBrowseGet`: opaque 10-minute directory tokens for the folder picker.
+- `POST /api/projects/fork` — `handleProjectSessionFork`: fork a session into another project (201).
+
+**Workspace**
+
+- `GET /api/workspace/tree` — `handleWorkspaceTreeGet`: bounded tree (depth 10, 100 entries per dir, ignored dirs like `node_modules`), returns only a display label for the root.
+- `GET /api/workspace/file?path=` — `handleWorkspaceFileGet`: contained text file read, 1 MiB cap, binary detection.
+- `GET /api/workspace/browse` — `handleWorkspaceBrowseGet`: permanently 410; directory browsing moved to `/api/projects/browse`.
+- `POST /api/workspace/root` — 405 in the route file itself (the workspace root is fixed when Fleet starts; no server handler involved).
+
+### NDJSON turn streaming, handler to client
+
+`POST /api/chat` streams NDJSON rather than SSE because the response is one request-scoped turn:
+
+1. `ChatRequestSchema.parse` validates the body; the session is resolved live or resumed by id (404 when unknown).
+2. `validateManagedAttachments` verifies uploads (duplicates, byte-length mismatches, size caps → 400/413); images become `ImageContent` parts, text files are inlined into `<attachment>` blocks appended to the prompt, and workspace attachments add a context line.
+3. Optional `model` / `thinkingLevel` is applied via `bridge.setModel` before prompting.
+4. A `ReadableStream` writes a `start` frame (id from `chooseChatStartId`, `runId` of the in-flight run or `pending`, `FLEET_ADAPTER_CAPABILITIES`), then subscribes a bridge listener filtered by session id. Frames flow through until the terminal `done` (augmented with the current presentation) or `error` frame closes the stream.
+5. `bridge.prompt(...)` is fired asynchronously; for backend session commands (`/compact`, `/refine`, `/goal`, `/autonomous`) the live frames are skipped and a synthetic `done` with `requestKind: "session-command"` is written from `sessionCommandResultText`. If the listener was lost (HMR, reconnect), a fallback `done` is synthesized from the canonical transcript so the browser never hangs in streaming state.
 
 ```mermaid
-sequenceDiagram
-    participant R as Route in web/app
-    participant C as handleChatPost
-    participant BR as PrimeBridge
-    participant E as handleChatEventsGet
-    participant S as SSE client
-
-    R->>C: POST /api/chat
-    C->>C: zod parse + attachment validation
-    C->>BR: prompt(sessionId, text)
-    BR-->>C: frames via listener
-    C-->>R: NDJSON start/delta/tool/done
-    Note over E,S: reconnect with Last-Event-ID
-    S->>E: GET /api/chat/events
-    E->>BR: replaySince(cursor)
-    E-->>S: connected + replayed + live frames
+graph TD
+    Client["Browser fetch POST /api/chat"] --> H["handleChatPost"]
+    H --> V{"ChatRequestSchema + attachments valid?"}
+    V -->|"no"| E400["400/413 JSON error"]
+    V -->|"yes"| B["getBridge() session resolve"]
+    B --> P["bridge.prompt fired async"]
+    H --> S["ReadableStream NDJSON"]
+    S -->|"start frame"| Client
+    P --> BR["bridge listener fan-out"]
+    BR -->|"delta / tool / state / presentation frames"| S
+    BR -->|"done or error"| S
+    S -->|"close"| Client
+    Client2["Browser EventSource GET /api/chat/events"] --> EV["handleChatEventsGet"]
+    EV --> RB["bridge.replaySince (RingBuffer)"]
+    RB -->|"replay + live + 15s heartbeat"| Client2
 ```
+
+### SSE replay channel
+
+`handleChatEventsGet` requires `?sessionId=` and honors `Last-Event-ID` (header or `lastEventId` query). On connect it writes a `connected` frame carrying `FLEET_ADAPTER_CAPABILITIES` (the turn stream's `start` frame is never ring-buffered, so reconnecting clients would otherwise lose the capability gate). It then replays ring-buffer entries with `seq > cursor` through `shouldReplaySseEvent` — first-time clients (cursor 0) receive only still-pending `tool-Question` frames, since answered questions stay in the buffer without terminal frames — and a 15-second heartbeat comment keeps the stream alive. If the cursor fell behind the buffer (`overflowed`), the client gets an `agent_settled` "resync-required" state frame and should refetch `GET /api/chat/session`.
+
+### Error envelopes
+
+`wrapApiHandler` catches everything: daemon disconnect patterns (`/cannot send daemon command/i`, `/daemon is not connected/i`) become `{ code: "NETWORK_DISCONNECTED", remediation: { action: "reconnect" } }` with the raw transport detail logged server-side only; other errors become `{ code: "UNKNOWN_ERROR", message }` after `safeErrorMessage` replaces absolute paths (POSIX and Windows, quoted or bare) with `[local path]`. Handlers that need specific statuses either return `Response.json(..., { status })` directly or throw errors carrying a `status` property (e.g. `ManagedAttachmentValidationError`).
 
 ## Integration points
 
-- [web app](packages--web-app) mounts each export as a thin route; routes add no
-  logic.
-- [web API reference](api--web-api) documents the REST surface
-  consumed by the browser.
-- [web-protocol](packages--web-protocol) provides request schemas and response
-  types; `fleet-contract.ts` provides `SessionIdSchema`/`ProjectIdSchema` and
-  attachment limits.
+- [web-app](packages--web-app) — owns the route-to-path mapping in `web/app/src/routes/api/` and the client calls in [api-client](packages--web-app--api-client).
+- [web API](api--web-api) — the wire contract: request/response shapes for every endpoint listed above.
+- [prime-bridge](packages--web-server--prime-bridge) — all session operations; [daemon-runtime](packages--web-server--daemon-runtime) underneath.
+- [chat protocol](packages--web-protocol) — request/response schemas, `FleetErrorEnvelope`, `FLEET_ADAPTER_CAPABILITIES`.
+- [providers and models](features--providers-and-models) — the providers/models/settings handlers implement its UI needs.
+- [workspace browsing](features--workspace-browsing) — tree/file handlers plus the project directory picker.
+- [projects and sessions](features--projects-and-sessions) — project CRUD, session fork across projects.
+- [managed kernels](features--managed-kernels) — the `/api/health` kernel gate.
+- [streaming chat](features--streaming-chat) — the NDJSON + SSE behavior described here.
 
 ## Entry points for modification
 
-- Add an endpoint: new module in `handlers/`, export from
-  `web/server/src/index.ts`, thin route in `web/app`, zod schema in
-  web-protocol, suite in `__tests__/`.
-- Change error shape or redaction: `web/server/src/wrap-api-handler.ts`
-  (covered by handler tests asserting message bodies).
-- Change provider catalog rules: `chat-providers.ts` plus
-  `custom-provider-store.ts`; provider tests include OAuth login state
-  machines and OCC instance allocation.
+- New endpoint: create `web/server/src/handlers/<area>.ts` exporting a `wrapApiHandler`-wrapped function, re-export from `web/server/src/index.ts`, then add the route file under `web/app/src/routes/api/` (the path only exists there).
+- Changing a request shape: update the schema in `web/protocol` first; handlers only parse.
+- Attachment limits: `MAX_ATTACHMENT_BYTES` / `MAX_TURN_ATTACHMENT_BYTES` come from `web/protocol/src/fleet-contract.ts`; storage rules live in `web/server/src/managed-attachments.ts`.
+- OAuth flows: `startOAuthLogin` / `pollOAuthLogin` / `continueOAuthLogin` / `cancelOAuthLogin` in `web/server/src/handlers/chat-providers-oauth.ts` keep per-process state with a 16-minute TTL.
+- Tests: per-handler suites under `web/server/src/__tests__/` use deterministic doubles; run from `web/server`.
 
 ## Key source files
 
-| File | Notes |
+| File | Purpose |
 | --- | --- |
-| `web/server/src/handlers/chat.ts` | NDJSON turn stream (244 lines) |
-| `web/server/src/handlers/chat-events.ts` | SSE replay (117 lines) |
-| `web/server/src/handlers/chat-providers.ts` | Provider catalog + credentials (284 lines) |
-| `web/server/src/handlers/chat-providers-oauth.ts` | OAuth login sessions (230 lines) |
-| `web/server/src/handlers/chat-settings.ts` | Settings view/patch (140 lines) |
-| `web/server/src/handlers/projects.ts` | Project registry endpoints (115 lines) |
-| `web/server/src/prime-config.ts` | Config singletons (131 lines) |
-| `web/server/src/project-registry.ts` | fleet-projects.json store (372 lines) |
-| `web/server/src/managed-attachments.ts` | Attachment storage (162 lines) |
-| `web/server/src/custom-provider-store.ts` | models.json writes (180 lines) |
-| `web/server/src/wrap-api-handler.ts` | Error wrapping + path redaction |
-
-Tests: 25 suites in `web/server/src/__tests__/` (handler suites for chat,
-attachments, providers, OAuth, settings, sessions, discover, project
-registry, workspace tree/file/root/browse, managed attachments, pending
-dialogs, SSE replay; the largest is the 1581-line event-mapper suite).
-
-Back to [web server](packages--web-server).
+| `web/server/src/handlers/chat.ts` | `POST /api/chat` NDJSON turn stream. |
+| `web/server/src/handlers/chat-events.ts` | `GET /api/chat/events` SSE replay channel. |
+| `web/server/src/handlers/chat-new.ts` / `chat-resume.ts` / `chat-session.ts` / `chat-sessions.ts` | Session create, resume, eager-load, list/rename/delete. |
+| `web/server/src/handlers/chat-attachments.ts` | Attachment upload and inline download. |
+| `web/server/src/handlers/chat-command.ts` / `chat-commands.ts` | Server-side slash commands and the command catalog. |
+| `web/server/src/handlers/chat-models.ts` / `chat-models-discover.ts` / `chat-model.ts` | Model listing, discovery, per-session selection. |
+| `web/server/src/handlers/chat-providers.ts` / `chat-providers-oauth.ts` | Provider CRUD, credentials, OAuth login state machine. |
+| `web/server/src/handlers/chat-question.ts` | Pending dialog answers. |
+| `web/server/src/handlers/chat-settings.ts` / `chat-resources.ts` | Settings get/patch, resource listing. |
+| `web/server/src/handlers/chat-openui-artifact.ts` / `chat-plan-presentation.ts` | Artifact and plan sidecar upserts. |
+| `web/server/src/handlers/projects.ts` | Project CRUD, browse tokens, project fork, `sessionStatus`. |
+| `web/server/src/handlers/workspace-tree.ts` / `workspace-file.ts` / `workspace-browse.ts` | Workspace reads (and the 410 stub). |
+| `web/server/src/handlers/health.ts` | Kernel readiness + uptime probe. |
+| `web/server/src/wrap-api-handler.ts` | The shared error envelope wrapper. |
+| `web/app/src/routes/api/` | TanStack Start route files assigning methods and paths. |

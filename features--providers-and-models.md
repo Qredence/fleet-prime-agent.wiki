@@ -1,304 +1,83 @@
 # Providers and models
 
-Active contributors: Zachary BENSALEM
+## Active contributors
 
-Fleet manages LLM providers and models through the web UI, writing through to
-the pinned Prime Agent engine's configuration. Credentials are stored in the
-engine's auth storage, custom providers are registered in the engine's
-`models.json`, and the model list comes from the engine's `ModelRegistry`. This
-page covers the provider catalog, credential endpoints, OAuth login, model
-listing and discovery, and the composer's model selector.
+- Zachary BENSALEM
 
-## Purpose
+## User story
 
-The engine resolves models from providers at turn time; Fleet's job is to let
-users configure that surface without touching JSON files by hand:
-
-- Show which providers are configured, which env var each one looks for, and
-  whether OAuth is available.
-- Accept pasted API keys for builtin providers and full registrations (base URL
-  + api family + model ids) for custom providers.
-- Run interactive OAuth logins (device-code or redirect-callback style) for
-  providers like GitHub Copilot.
-- List models (filtered by auth and enabled-model patterns), discover models
-  from OpenAI-compatible endpoints, and apply model/thinking-level choices to
-  live sessions.
-
-Credential secrets never appear in API responses: the server reports only
-`isConfigured` booleans and env-var hints. See [Security](security) for
-the broader secret-handling policy.
+You open Settings, paste an OpenAI key, add a self-hosted OpenAI-compatible endpoint with a name and a base URL, discover its models, and pick one as the default. Fleet stores the credential in the engine's `auth.json`, registers the endpoint in the engine's `models.json`, and the new models show up in the composer's model picker for every session in the project.
 
 ## How it works
 
-### Provider catalog
+### The provider list
 
-`web/protocol/src/provider-catalog.ts` is the shared, browser-safe source of
-truth for provider identity:
+`GET /api/chat/providers` (`web/server/src/handlers/chat-providers.ts`) is fully engine-driven: it unions the built-in providers reported by pi-ai's `getProviders()` with the custom providers defined in `~/.prime/agent/models.json`, and always offers the generic OpenAI Chat Completions slot. Display names come from a built-in table plus [the provider catalog](packages--web-protocol) (`web/protocol/src/provider-catalog.ts`); `isConfigured` comes from the engine's `ModelRegistry.getProviderAuthStatus`. The env-var hint shown next to a credential field (`OPENAI_API_KEY`, `GEMINI_API_KEY`, …) is mirrored in `web/server/src/prime-provider-env-map.ts` — an inlined copy of pi-ai's private `envMap`, extended with special cases for `ANTHROPIC_API_KEY` and Bedrock's bearer token.
 
-- `PI_PROVIDER_CATALOG` is the user-facing credential surface: id, display
-  name, and the single env var used for detection (`OPENAI_API_KEY`,
-  `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, ...). It is intentionally a subset of
-  the engine's full provider list, `PI_LLM_RUNTIME_PROVIDER_IDS`, which mirrors
-  pi-ai's env map and is kept in sync by a catalog integrity test.
-- `authType: "oauth"` marks OAuth-only providers (`github-copilot`), which are
-  excluded from the key-paste UI (`CREDENTIAL_UI_PROVIDERS`).
-- `INFRA_PROVIDER_IDS` (daytona, daytona-target, OCC base-url/model companions)
-  are config entries, not selectable LLMs.
-- Provider id families: `openai-chat-completions` is the reserved default
-  OpenAI-compatible slot; named instances get
-  `openai-chat-completions+<slug>` (`isOccProviderId`); general custom
-  providers get `custom+<slug>` (`isCustomProviderId`). `allocateProviderId`
-  appends `-2`, `-3`, ... then a timestamp suffix to find a free id, and
-  `toInstanceSlug` normalizes display names (lowercase, accent-stripped,
-  hyphenated, 48 chars).
-- `PiCustomProviderApi` names the four engine api families for custom
-  providers: `openai-completions`, `openai-responses`, `anthropic-messages`,
-  `google-genai`. `isOccFamilyApi` picks the two OpenAI-compatible ones, which
-  is what model discovery supports.
-- `PROVIDER_ENV_SCRUB_VAR_NAMES` lists every provider env var scrubbed from
-  remote (Vercel) runtimes so org keys never reach chat or tools.
+The catalog separates three concerns:
 
-### Provider endpoints
+- `PI_PROVIDER_CATALOG` — the user-facing credential surface (16 entries) with each provider's detection env var; `github-copilot` is OAuth-only.
+- `INFRA_PROVIDER_IDS` — providers that are infrastructure rather than selectable LLMs (Daytona sandbox, the OpenAI-compatible base-URL/model companion entries); excluded from credential UI and model scrubbing.
+- `PI_LLM_RUNTIME_PROVIDER_IDS` and `PROVIDER_ENV_SCRUB_VAR_NAMES` — the full engine provider list and the env vars scrubbed on Vercel so org credentials never reach chat or bash. A catalog integrity test fails if these drift from the engine.
 
-`web/server/src/handlers/chat-providers.ts` serves Settings → Providers:
+### Custom providers beyond the catalog
 
-- `GET /api/chat/providers` — builds one `ChatProviderInfo` row per provider
-  id (builtin ids from the engine's `getProviders()`, plus every
-  `models.json` custom entry, plus the always-offered default OCC slot). Each
-  row carries `isConfigured` from `ModelRegistry.getProviderAuthStatus`, an
-  env-var hint (builtin: from the mirrored `PRIME_PROVIDER_ENV_MAP` plus two
-  extra hints for anthropic and bedrock; custom: the recorded env var name),
-  and for OCC/custom rows the api family, base URL, display name, model ids,
-  and a `discoverable` flag. No secret values are included.
-- `POST /api/chat/providers` — two paths. Plain catalog providers store the key
-  in `AuthStorage` (`{ type: "api_key", key }`) and reload auth. Managed
-  providers (`custom+*`, OCC ids, `providerId: "custom"`, or
-  `createOccInstance: true`) are validated (http(s) base URL required, api
-  family must be one of the four, at least one model id for instances),
-  registered through `upsertCustomProvider` into
-  `~/.prime/agent/models.json`, then the key is stored under the final provider
-  id. Creating a new instance requires `displayName`.
-- `DELETE /api/chat/providers` — removes the auth entry, and for managed ids
-  also deletes the `models.json` registration (the default OCC slot keeps a
-  synthesized row afterwards).
+Any OpenAI/Anthropic/Google-compatible endpoint can be registered through two id families: named OpenAI Chat Completions instances (`openai-chat-completions+<slug>`) and general custom providers (`custom+<slug>`). Display names are normalized by `toInstanceSlug` (lowercase, accent-free, ≤ 48 chars), and `allocateProviderId` appends `-2`, `-3`, … then a timestamp suffix on collision. Saving calls `POST /api/chat/providers`, which:
 
-Every mutation responds with the full refreshed provider list, so the UI just
-replaces its cache.
+1. Upserts the provider into `models.json` via `web/server/src/custom-provider-store.ts` — preserving fields the UI does not manage (`compat`, `modelOverrides`, `headers`), mapping the UI's `google-genai` API family to the engine's `google-generative-ai`, and storing the **env-var name** (derived by `envVarNameForManagedProvider`, e.g. `CUSTOM_NEBIUS_API_KEY`) in `apiKey` while the secret itself goes to `auth.json`.
+2. Stores the credential with `AuthStorage.set` and reloads auth + `ModelRegistry` so the change applies to active sessions.
 
-### Custom provider store
+`DELETE /api/chat/providers` removes the `models.json` entry and the credential together. OAuth providers (GitHub Copilot) instead use `POST /api/chat/providers/oauth` for a browser login flow.
 
-`web/server/src/custom-provider-store.ts` owns the `models.json` writes:
+### Model listing and patterns
 
-- Entries follow the engine's `ModelsConfig.providers[id]` shape. Fields the
-  UI does not manage (`compat`, `modelOverrides`, `headers`, model-level
-  extras) are preserved verbatim on upsert; model lists merge by id with
-  incoming fields winning.
-- `apiKey` in `models.json` is an **env-var reference**, not a secret:
-  `envVarNameForManagedProvider` derives names like
-  `OPENAI_CHAT_COMPLETIONS_API_KEY`, `OPENAI_CHAT_COMPLETIONS_<SLUG>_API_KEY`,
-  or `CUSTOM_<SLUG>_API_KEY`; the actual key lives in the engine's auth
-  storage (`~/.prime/agent/auth.json`) keyed by provider id.
-- Api family mapping: the Settings value `google-genai` is stored as
-  `google-generative-ai` (`storedApiForCustomProvider`) and mapped back on
-  read (`uiApiForCustomProvider`). Other families round-trip unchanged.
-- Writes are atomic (temp file + rename), the directory is created mode 0700,
-  and a corrupt existing `models.json` aborts the update rather than being
-  overwritten (reads tolerate `//` comments and trailing commas).
-- `isDiscoverableEntry` gates model discovery: only entries with an http(s)
-  base URL and no api family, or an OCC-family api family, qualify.
-
-### OAuth login flow
-
-`web/server/src/handlers/chat-providers-oauth.ts` exposes
-`POST /api/chat/providers/oauth` as a stateful device-code-style state machine
-in one endpoint. The request body decides the transition:
-
-| Body | Action |
-| --- | --- |
-| `{ providerId }` | `startOAuthLogin` — validate against the engine's OAuth providers, create a login session, kick off `AuthStorage.login` |
-| `{ loginId }` | poll the current status snapshot |
-| `{ loginId, promptAnswer }` | continue — feed the answer into the pending prompt (e.g. pasted redirect URL) |
-| `{ cancel: true, loginId }` | abort the controller and drop the session |
-
-Server-side, `startOAuthLogin` runs the engine login with callbacks:
-`onAuth` records `authUrl` + `instructions` and extracts the user code with
-`extractOAuthUserCode` (regex `Enter code:\s*([A-Za-z0-9-]+)`); `onPrompt` and
-`onManualCodeInput` park the login in `waiting` with a `prompt` describing what
-to paste and suspend on a promise until `continueOAuthLogin` resolves it.
-Completion reloads auth and the response's `success` status carries the
-refreshed provider list. Logins expire after 16 minutes
-(`LOGIN_TTL_MS`); login sessions are module-level state and do not survive HMR.
+`GET /api/chat/models` returns `ModelRegistry.getAll()`; scope `enabled` (the default) filters to models with configured auth and then applies the project's `enabledModels` patterns using `web/protocol/src/model-patterns.ts`: `undefined` allows all, `[]` denies all, otherwise a pattern matches case-insensitively against the model's id, `modelId`, name, key, and `provider/modelId` forms, with `*`/`?` globs and an optional trailing `:<thinking-level>` suffix that is stripped before matching. `POST /api/chat/models/discover` fetches `<baseUrl>/v1/models` from a discoverable OCC-family endpoint with the stored bearer key (10-second timeout) and merges the discovered ids into `models.json` via `addCustomProviderModelIds`.
 
 ```mermaid
-sequenceDiagram
-    participant UI as Settings dialog
-    participant API as POST /api/chat/providers/oauth
-    participant Engine as AuthStorage.login (pi-ai oauth)
-
-    UI->>API: { providerId: "github-copilot" }
-    API->>Engine: login(providerId, callbacks)
-    Engine-->>API: onAuth { url, instructions }
-    API-->>UI: { status: "waiting", loginId, authUrl, userCode }
-    loop every 1.5s
-        UI->>API: { loginId } (poll)
-        API-->>UI: snapshot
-    end
-    opt prompt for redirect URL
-        UI->>API: { loginId, promptAnswer: "http://localhost:...?code=..." }
-    end
-    Engine-->>API: login promise resolves
-    API-->>UI: { status: "success", providers: [...] }
+graph TD
+    D["Settings dialog<br/>Providers and LLM Models panes"] -->|"POST /api/chat/providers"| P["handlers/chat-providers.ts"]
+    D -->|"PATCH /api/chat/settings"| S["handlers/chat-settings.ts"]
+    D -->|"POST /api/chat/models/discover"| DISC["handlers/chat-models-discover.ts"]
+    P -->|"credential"| A["AuthStorage (auth.json)"]
+    P -->|"provider registration"| MJ["models.json<br/>custom-provider-store"]
+    P --> R["AuthStorage + ModelRegistry reload"]
+    DISC --> MJ
+    S --> SM["SettingsManager<br/>default model + enabledModels"]
+    MJ --> L["GET /api/chat/models<br/>scope=enabled + patterns"]
+    SM --> L
+    L --> MP["Model picker and session defaults"]
 ```
 
-The client loop lives in
-`web/design/src/components/fleet-pi/pi/config-panel/sections/use-oauth-login-flow.ts`
-(poll interval 1.5s, cancellation on unmount, generation counters to discard
-stale results).
+### Draft and commit in the settings dialog
 
-### Model listing
+The settings dialog (`web/design/src/components/product/fleet-pi/pi/settings-dialog.tsx`) is a 9-section registry (`settings-sections.ts`: appearance, chat, sandbox, providers, llm-models, skills, pi-harness, keybindings, sessions) over a single draft of `ChatPiSettings` with per-section commit and a discard flow. The provider panes are handled by `ProviderCredentialsSection` and its controller (`use-provider-credentials-controller.ts`): an add-picker lists unconfigured providers plus a "Custom provider" template row, an OCC pick starts a named instance, and `canSave` enforces the per-family required fields (base URL + model for OCC, display name + models for custom). Saving calls `onUpdateProvider` → `POST /api/chat/providers` and reports success as "applied to your active sessions".
 
-`GET /api/chat/models` (`web/server/src/handlers/chat-models.ts`) reads
-`ModelRegistry.getAll()` from the engine and projects each model into
-`ChatModelInfo`:
+The LLM Models pane (`use-model-defaults-form.ts`) merges the full catalog (`scope=all`) with discovery results filtered to configured providers; enable/disable toggles autosave new `enabledModels` patterns immediately, while the default model goes through the explicit commit flow (`commitModelSettings` → `PATCH /api/chat/settings`, which writes the engine's settings via `SettingsManager.setDefaultModelAndProvider` / `setEnabledModels`). Closing the dialog either silently commits the model draft, prompts a discard dialog, or waits while a save is in flight.
 
-- `key` is `provider/id`; `available` reflects configured auth
-  (`hasConfiguredAuth`).
-- Thinking levels come from the engine's `getSupportedThinkingLevels`; the
-  default level is `medium` for reasoning models and `off` otherwise, clamped
-  to the supported set.
-- `scope=enabled` (the default) filters to models with configured auth and,
-  when the cwd's settings define `enabledModels`, to models matching those
-  patterns; `scope=all` returns the full registry for Settings model curation.
-- Enabled-model patterns (`web/protocol/src/model-patterns.ts`) are glob
-  matches against id/name/key/`provider/id` forms, case-insensitive, with a
-  trailing `:<level>` thinking suffix stripped. `undefined` allows all models,
-  `[]` denies all. Glob regexes are cached (cap 500).
-- The response also returns `selectedModelKey`, `defaultProvider`,
-  `defaultModel`, and `defaultThinkingLevel` from the cwd-scoped settings, so
-  the composer can restore the saved selection. Model defaults are edited via
-  `PATCH /api/chat/settings` (see
-  [Web API](api--web-api)).
+## Key modules
 
-Model resolution is cwd-scoped: the handler resolves the request's
-`projectId` to a canonical directory and uses `settingsFor(cwd)`.
-
-### OCC model discovery
-
-`POST /api/chat/models/discover`
-(`web/server/src/handlers/chat-models-discover.ts`) probes a custom provider's
-OpenAI-compatible `/v1/models` endpoint:
-
-1. Look up the stored API key via `ModelRegistry.getApiKeyForProvider`; no key
-   means an empty result, not an error.
-2. Only OCC-family entries with an http(s) base URL qualify; anything else
-   returns empty.
-3. `openAiModelsUrl` appends `/v1/models` (or just `/models` when the base URL
-   already ends in `/v1`), strips query/hash, and the server fetches it with
-   `Authorization: Bearer <key>` and a 10s timeout.
-4. Discovered ids are returned as minimal `ChatModelInfo` rows
-   (`reasoning: false`, input text only, thinking `off`) and appended to the
-   provider's `models.json` entry via `addCustomProviderModelIds`, preserving
-   existing model definitions.
-
-Discovery failures (network, non-200, bad JSON) all degrade to an empty
-`models` list.
-
-### Applying model and thinking level
-
-- `POST /api/chat/model` (`handlers/chat-model.ts`) calls
-  `PrimeBridge.setModel`, which validates the pair against the registry
-  ("Unknown model" otherwise) and forwards to the session connection.
-- Turn requests can carry a `model` selection too: `handleChatPost` applies
-  `setModel` and, when the selection includes a `thinkingLevel`,
-  `connection.setThinkingLevel` before firing the prompt. `PrimeBridge` also
-  exposes a session-wide `setThinkingLevel` fan-out across live sessions.
-- Thinking levels on the wire are the seven-value `ChatThinkingLevel` union:
-  `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`
-  (`web/protocol/src/chat-protocol.ts`). The design package maps them to labels
-  and clamps selections to what a model supports
-  (`availableThinkingLevels`/`clampThinkingLevel` in
-  `web/design/src/lib/pi/chat-helpers.ts`).
-- Forks carry the source model/thinking level/service tier over explicitly
-  (skipping the engine's `unknown/unknown` placeholder model), so a forked
-  session does not silently fall back to defaults.
-- Error frames from turns pass through `withOAuthBindingGuidance` in
-  `web/server/src/event-mapper.ts`: messages matching
-  `Stored OAuth credentials are not bound to <url>; re-run /mcp login <name>`
-  are rewritten into actionable guidance (the 0.8.0 runtime made MCP OAuth
-  credentials endpoint-bound, so pre-upgrade logins need one re-login).
-
-### Model selector UX
-
-The composer's model picker is
-`web/design/src/components/elements/model-selector.tsx`:
-
-- A combobox popover that groups models by provider, searches across
-  id/name/provider/keywords, marks unavailable models, and shows a reasoning
-  effort slider (over the model's `efforts`) when the selected model is a
-  reasoning model.
-- It is mounted as the leading action of the input bar
-  (`web/design/src/components/fleet-pi/chat/fleet-pi-input-bar.tsx`), next to
-  the mode selector, with the effort shown inline in the trigger on wide
-  layouts.
-- Model options come from `GET /api/chat/models` (enabled scope) via
-  `useChatModels`/`useChatModelCatalog` in `web/app/src/lib/pi/chat-queries.ts`;
-  the Settings dialog additionally gets the `scope=all` catalog plus model
-  discovery for OCC providers.
-- Selection state is held in `useChatShellState` (`modelKey`,
-  `thinkingLevel`, `modelSelection`) and sent along with turns by `usePiChat`.
-
-Settings → Providers UI (`provider-credentials-section.tsx`,
-`provider-credentials-list.tsx`, `provider-credentials-editor.tsx`,
-`provider-oauth-sign-in.tsx` in
-`web/design/src/components/fleet-pi/pi/config-panel/sections/`) consumes the
-`ChatProviderInfo` rows: configured providers with remove/update actions, an
-add-provider picker over unconfigured catalog entries, key paste with env-var
-hints, and the OAuth sign-in panel driven by the flow above.
-
-## Key source files
-
-| File | Role |
+| Module | What it does |
 | --- | --- |
-| `web/protocol/src/provider-catalog.ts` | Catalog, id families, slugs, env scrub lists |
-| `web/protocol/src/model-patterns.ts` | Glob/exact enabled-model pattern matching |
-| `web/protocol/src/chat-protocol.ts` | `ChatProviderInfo`, `ChatModelInfo`, OAuth request/response, `ChatThinkingLevel` |
-| `web/server/src/handlers/chat-providers.ts` | List/update/remove providers |
-| `web/server/src/handlers/chat-providers-oauth.ts` | OAuth login state machine |
-| `web/server/src/handlers/chat-models.ts` | Model listing with scope + patterns |
-| `web/server/src/handlers/chat-models-discover.ts` | OCC `/v1/models` discovery probe |
-| `web/server/src/handlers/chat-model.ts` | Per-session model switch |
-| `web/server/src/custom-provider-store.ts` | `models.json` reads/writes, env-var references, api mapping |
-| `web/server/src/prime-provider-env-map.ts` | Mirror of pi-ai's provider env map |
-| `web/server/src/prime-config.ts` | `AuthStorage`/`ModelRegistry` singletons, `reloadAuth` |
-| `web/server/src/event-mapper.ts` | `withOAuthBindingGuidance` on error frames |
-| `web/design/src/components/elements/model-selector.tsx` | Composer model/effort picker |
-| `web/design/src/components/fleet-pi/pi/config-panel/sections/` | Settings provider UI + OAuth flow hook |
-| `web/app/src/lib/pi/chat-queries.ts` | React Query wrappers for model/provider endpoints |
+| `web/protocol/src/provider-catalog.ts` | Catalog, infra/OAuth filtering, instance-id helpers (`toInstanceSlug`, `allocateProviderId`), scrub lists |
+| `web/protocol/src/model-patterns.ts` | Glob/exact model-pattern matching with thinking-level suffix stripping |
+| `web/server/src/handlers/chat-providers.ts` | `GET`/`POST`/`DELETE /api/chat/providers`; credential + models.json registration |
+| `web/server/src/handlers/chat-models.ts` | Model listing with enabled-scope pattern filtering |
+| `web/server/src/handlers/chat-models-discover.ts` | `/v1/models` discovery for OCC-family endpoints |
+| `web/server/src/custom-provider-store.ts` | Read/upsert/remove custom providers in `~/.prime/agent/models.json` (atomic writes, field preservation) |
+| `web/server/src/prime-provider-env-map.ts` | Mirrored env-var hints for built-in provider credential fields |
+| `web/server/src/prime-config.ts` | Process-wide `AuthStorage`, `ModelRegistry`, `SettingsManager` singletons |
+| `web/server/src/handlers/chat-settings.ts` | `GET`/`PATCH /api/chat/settings` onto engine settings (defaults, enabledModels, compaction, …) |
+| `web/design/src/components/product/fleet-pi/pi/settings-dialog.tsx` | Dialog shell: draft core, per-section save, discard-on-close |
+| `web/design/src/components/product/fleet-pi/pi/config-panel/sections/use-provider-credentials-controller.ts` | Provider editing state machine: picker, custom/OCC editors, save/remove |
+| `web/design/src/components/product/fleet-pi/pi/settings/use-model-defaults-form.ts` | Model curation: discovery, pattern autosave, default-model commit, baseline/dirty tracking |
 
-## Edge cases and gaps
+## Configuration and extension points
 
-- `GET /api/chat/providers` always synthesizes the default
-  `openai-chat-completions` row even with no `models.json` entry, so the "add
-  named instance" flow stays visible; removing the default slot's registration
-  leaves that synthesized row behind.
-- The model discovery probe sends the stored key as a bearer token to the
-  user-configured base URL; a base URL pointed at a malicious host would
-  receive the key. The server only does this for explicit user-configured
-  providers.
-- OAuth login sessions are process-local and expire after 16 minutes; an HMR
-  restart of the dev server drops in-flight logins (polling then reports
-  "Unknown or expired OAuth login").
-- Discovered models are registered as text-only, non-reasoning, thinking `off`
-  stubs; richer capabilities must be added to `models.json` manually.
-- `enabledModels` patterns come from cwd-scoped engine settings, so different
-  projects can offer different model subsets even with identical credentials.
-- The `google-genai` ↔ `google-generative-ai` mapping exists only in the
-  custom-provider store; builtin Google providers use engine naming directly.
+- Credentials per provider live in the engine's `auth.json`; custom endpoints in `models.json` — both edited through the API, never hardcoded.
+- Adding an engine built-in requires updating `PRIME_PROVIDER_ENV_MAP` (or `EXTRA_BUILTIN_ENV_HINTS`), `PI_LLM_RUNTIME_PROVIDER_IDS`, and the scrub list; the catalog integrity test enforces the sync.
+- `enabledModels` accepts globs (`openai/gpt-4*`) and per-pattern thinking suffixes; an empty array intentionally disables all models.
+- Instance-id allocation is shared by the local file store so future store backends keep the same id scheme.
 
-## Related pages
+## Integration with the rest of the system
 
-- [Web API](api--web-api) — endpoint reference
-- [Web protocol](packages--web-protocol) — contract types
-- [PrimeBridge](packages--web-server--prime-bridge) — where `setModel` lands
-- [Streaming chat](features--streaming-chat) — model selection in turn requests
-- [Security](security) — credential storage and scrubbing
+Provider credentials and model defaults are read per session by [prime-bridge](packages--web-server--prime-bridge) (`setModel` resolves through `ModelRegistry` before delegating to the connection) and per project by the cwd-scoped settings described in [settings panels](packages--web-design--panels-settings). The catalog and pattern helpers are part of [web-protocol](packages--web-protocol), shared by client and server. The full request surface is listed in [the web API](api--web-api), and related configuration knobs are indexed in [the configuration reference](reference--configuration).

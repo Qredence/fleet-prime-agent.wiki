@@ -1,109 +1,66 @@
 # Slash commands
 
-Active contributors: Zachary BENSALEM
+**Active contributors:** Zachary BENSALEM
 
-The composer understands two classes of slash input. Backend session commands (`/compact`, `/refine`, `/goal`, `/autonomous`) are sent through the normal chat transport and executed by the upstream engine's `AgentSession` command executor; the web UI never interprets them. Everything else is a client-side command: dispatched in the browser, either purely local (open the model picker, copy the last reply) or backed by a small bridge endpoint (`POST /api/chat/command`). Autocomplete for both classes comes from `GET /api/chat/commands` merged with the client's builtin catalog.
+## User story
 
-## Purpose
-
-Slash commands give the web port parity with the Prime Agent TUI's command surface without routing UI-only concerns through the engine. Local commands resolve instantly and echo their result into the transcript as a non-persisted local message; engine commands run as real turns with a synthetic completion message describing the outcome.
+Typing `/` in the composer drops a filtered menu of commands — built-ins like `/model` and `/fork`, skills and prompts as `/skill:name`-style entries, and extension commands. Some commands act instantly (`/new` starts a session, `/settings` opens the dialog), some print a result into the conversation (`/context` shows token usage, `/tree` renders the branch tree), and four of them — `/compact`, `/refine`, `/goal`, `/autonomous` — are sent to the agent itself and executed by the engine, with the outcome echoed back as a message. TUI-only commands such as `/quit` politely explain that they do not apply to the web.
 
 ## How it works
 
+**Palette.** The menu is `InputSuggestionsOverlay` inside `web/design/src/components/registry/beui/agents/input-bar.tsx`: the regex `/^\/([^\s/]*)$/` turns the composer text into a query, filters the `slashCommands` list by id/label/value, and handles ArrowUp/ArrowDown, Escape (dismiss), and Enter/Tab (select). Selecting an item either inserts its value (e.g. seeding `/fork ` with its argument hint) or consumes it when the app handles it immediately. The list itself comes from `buildSlashCommands` (`web/app/src/lib/pi/slash-commands.ts`): the client's `WEB_BUILTIN_SLASH_COMMANDS` table first, then the server catalog from `GET /api/chat/commands` (builtins, `skill:*` commands when `enableSkillCommands` is on, prompts, and extension commands), then active skills/prompts from the resources endpoint — API results never replace built-ins. A separate `ChatCommandPalette` (`web/design/src/components/product/fleet-pi/chat-command-palette.tsx`, the Cmd+K dialog) covers sessions, panels, and theme, and is not part of the slash system:
+
+![Fleet Prime web app — Cmd+K command palette (sessions, panels, theme)](images/web-app-command-palette.png)
+
+**Dispatch.** On submit, `handleLocalSlashSubmit` (`web/app/src/lib/pi/use-local-slash-actions.ts`) parses the input with `parseSlashInput`, normalizes aliases server-style (`clear`→`new`, `usage`→`context`, `thinking`→`effort`, `rename`→`name`, `side`→`btw`), and calls `resolveLocalSlashAction`. Three outcomes:
+
+- *UI-side actions* resolve without any server call: model/effort pickers (`/model`, `/effort`, `/scoped-models`), settings tabs (`/settings`, `/config`, `/login`, `/mcp`), `/new`, `/openui <request>`, `/copy`, `/share` (clipboard transcript), and explicit TUI-only notices (`/update`, `/fullscreen`, `/quit`, plus not-yet-wired ones like `/import`, `/btw`, `/heartbeat`).
+- *Bridge-side actions* POST to `/api/chat/command` (`web/server/src/handlers/chat-command.ts`), which calls bridge methods: `session`, `name`, `context`, `system-prompt`, `export`, `reload`, `tree` (with optional branch navigation), `fork`, and `clone` (fork/clone return `{ newSessionId, selectedText }`, and the client resumes into the new session). Every result — success or failure — is echoed into the transcript.
+- *Engine-side session commands* — exactly `/compact`, `/refine`, `/goal`, `/autonomous` — return `null` from `resolveLocalSlashAction`, so the composer sends the original slash text as a normal message through `POST /api/chat`.
+
+**Echo messages.** Echoes are created by `appendLocalMessage` (`web/app/src/lib/pi/use-pi-chat.ts`): assistant-role messages with `source: "local"`. They are never persisted to the transcript or sent to the engine — they mirror what the TUI's `showStatus`/`showError` prints. `groupMessages` in `fleet-pi-agent-chat.tsx` starts a new conversation turn whenever it sees a `source: "local"` assistant message, so echoes render standalone instead of being glued to the previous turn. Transcript helpers (`/share`, `/copy`) also skip `source: "local"` messages.
+
+**Session commands end to end.** `parseBackendSessionCommand` (`web/server/src/session-commands.ts`) recognizes the four names on a single-line message; `handleChatPost` computes the result text up front (`initialRefinementCount` snapshot), subscribes to frames but suppresses them for command requests (the session-wide stream stays owned by the SSE channel), and after `bridge.prompt` — which awaits `promptAndWait` plus `waitForIdle` so a command queued behind a running turn completes first — writes one synthetic `done` frame with `requestKind: "session-command"`, a `source: "local"` assistant message built by `sessionCommandResultText` (`/refine` reports applied edits or the refinement error; `/goal` reports status and objective; others say `/name completed.`), and the current presentation. On the client, the command POST resolves its stream admission on the `start`/`queue` frames, and its `done` settles the optimistic user message without feeding the main turn reducer — the active turn's assistant bubble is left untouched.
+
 ```mermaid
-flowchart TD
-    A[Composer input /cmd args] --> B{handleLocalSlashSubmit}
-    B -->|resolveLocalSlashAction returns action| C[Local dispatch in browser]
-    C --> C1[UI rewrite: model/effort/settings/new/openui]
-    C --> C2[POST /api/chat/command: session/name/context/export/fork/clone/tree/reload]
-    C --> C3[Local echo: logs/share/copy/hotkeys/changelog]
-    B -->|returns null: compact/refine/goal/autonomous/prompts/skills| D[sendMessage via POST /api/chat]
-    D --> E[parseBackendSessionCommand on server]
-    E -->|match| F[Engine AgentSession executes command]
-    F --> G[Synthetic done frame with sessionCommandResultText]
-    E -->|no match| H[Sent to the model as ordinary prompt text]
+graph TD
+    SL["/ in composer"] --> OVL["InputSuggestionsOverlay<br/>filter buildSlashCommands list"]
+    OVL --> SUB["submit /cmd args"]
+    SUB --> RES["resolveLocalSlashAction"]
+    RES -->|"UI-side"| UI["pickers · settings · clipboard · toasts"]
+    RES -->|"bridge-side"| CMD["POST /api/chat/command<br/>session · name · context · system-prompt · export · reload · tree · fork · clone"]
+    RES -->|"null (engine-side)"| CHAT["POST /api/chat<br/>/compact /refine /goal /autonomous"]
+    UI --> ECHO["appendLocalMessage<br/>source: local echo"]
+    CMD --> ECHO
+    CHAT --> BR["bridge.prompt → promptAndWait + waitForIdle"]
+    BR --> DONE["synthetic done<br/>requestKind: session-command"]
+    DONE --> SETTLE["settle optimistic message,<br/>skip main reducer"]
 ```
 
-### Backend session commands
+## Key modules
 
-`web/server/src/session-commands.ts` defines the server-side recognition:
-
-- `BACKEND_SESSION_COMMAND_NAMES` is exactly `compact`, `refine`, `goal`, `autonomous`.
-- `parseBackendSessionCommand(text)` matches `^\/(\S+)(?:\s+([\s\S]*))?$` on single-line input only (any line break disqualifies), trims the args, and returns the parsed command.
-- `sessionCommandResultText(command, presentation, initialRefinementCount)` renders the terminal message for the web transcript: `/refine` reports `Refined continual harness state: N edits applied.` from the newest presentation refinement (or the refinement error), `/goal` reports `Goal <status>: <objective>` or `No active goal.`, and the rest report `/<name> completed.`
-
-In `handleChatPost` (`web/server/src/handlers/chat.ts`), when the assembled prompt (message plus attachment context) parses as a backend command:
-
-1. The handler records `initialRefinementCount` from the current presentation before prompting.
-2. The POST response's event listener skips all live session frames (`if (backendSessionCommand) return`) — session commands share the session-wide event stream with any active turn, and the SSE channel owns the live frames.
-3. The `start` frame is tagged `requestKind: "session-command"`.
-4. `PrimeBridge.prompt` forwards the text to `connection.promptAndWait` and, because the command may queue behind an active turn, additionally awaits `connection.waitForIdle()` before resolving.
-5. After resolution the handler writes a single synthetic `done` frame whose message text is `sessionCommandResultText(...)`, then closes the stream.
-
-The client treats `requestKind: "session-command"` frames specially in `use-pi-chat-messaging.ts`: the `start` frame resolves the queued submission's admission, and the `done` frame settles the optimistic user message and appends the result message locally instead of running it through the turn reducer, so it cannot clobber the assistant bubble of the main stream.
-
-### Client-side slash commands
-
-`web/app/src/lib/pi/slash-commands.ts` is the dispatcher (a web port of the TUI's builtin command chain). On submit, `parseSlashInput` extracts `/cmd args`; aliases are resolved first, mirroring the TUI mapping:
-
-| Alias | Resolves to |
+| Module | What it does |
 | --- | --- |
-| `/clear` | `/new` |
-| `/usage` | `/context` |
-| `/thinking` | `/effort` |
-| `/rename` | `/name` |
-| `/side` | `/btw` |
+| `web/app/src/lib/pi/slash-commands.ts` | `WEB_BUILTIN_SLASH_COMMANDS` table, alias map, `parseSlashInput`, `resolveLocalSlashAction` dispatch, `buildSlashCommands` palette merge. |
+| `web/app/src/lib/pi/use-local-slash-actions.ts` | `applyLocalSlashAction` — UI actions, `/api/chat/command` calls, echo formatting, fork picker wiring. |
+| `web/app/src/lib/pi/use-chat-workspace-data.ts` | Composes the palette list (`buildSlashCommands` with resources + command catalog) and routes submit/select into the slash hooks. |
+| `web/app/src/lib/pi/use-pi-chat.ts` | `appendLocalMessage` — the `source: "local"` echo factory. |
+| `web/design/src/components/registry/beui/agents/input-bar.tsx` | Slash suggestion overlay: query matching, keyboard handling, insert-vs-consume selection. |
+| `web/design/src/components/product/fleet-pi/chat-command-palette.tsx` | The separate Cmd+K command palette (sessions, panels, theme). |
+| `web/design/src/components/product/fleet-pi/chat/fleet-pi-agent-chat.tsx` | `groupMessages` turn boundary for `source: "local"` messages. |
+| `web/server/src/handlers/chat-command.ts` | `POST /api/chat/command` — bridge-backed commands (`session`, `name`, `context`, `system-prompt`, `export`, `reload`, `tree`, `fork`, `clone`). |
+| `web/server/src/handlers/chat-commands.ts` | `GET /api/chat/commands` — server catalog merged into the palette (builtins, skills, prompts, extension commands). |
+| `web/server/src/session-commands.ts` | `parseBackendSessionCommand` (`compact`/`refine`/`goal`/`autonomous`) and `sessionCommandResultText` for the echo. |
+| `web/server/src/handlers/chat.ts` | Session-command flow inside `handleChatPost`: suppressed frame subscription, `requestKind: "session-command"` completion. |
 
-`resolveLocalSlashAction(command, args)` returns a `LocalSlashAction` for every locally handled command and `null` for `compact`, `refine`, `goal`, `autonomous` (and anything unknown), which fall through to the normal chat transport. `useLocalSlashActions` (`web/app/src/lib/pi/use-local-slash-actions.ts`) executes the actions:
+## Configuration and extension points
 
-- **UI rewrites, no backend call:** `/model [provider/id]` sets a known model directly or opens the model picker; `/effort [level]` sets the thinking level when valid for the current model or opens the effort picker; `/settings` and `/config` open Settings tabs (appearance, chat); `/login` opens the providers tab; `/new` starts a session; `/openui <request>` triggers an OpenUI artifact request (see [OpenUI artifacts](features--openui-artifacts)).
-- **Bridge commands via `POST /api/chat/command`** (`web/server/src/handlers/chat-command.ts`): `/session` (info echo), `/name <name>` (rename), `/context` (token/context usage), `/system-prompt` (full system prompt echo), `/export [path]` (HTML or JSONL export), `/reload` (keybindings, extensions, skills, prompts, themes), `/tree [args]` (branch listing with `*` on the current leaf), `/fork [entry-id]` (fork into a new session, then resume it; without args the client fetches the tree and opens a fork picker dialog), `/clone` (duplicate at the current leaf, then resume).
-- **Purely local echoes:** `/share` copies the transcript as markdown to the clipboard (Gist upload is TUI-only), `/copy` copies the last assistant message, `/logs` points at `~/.prime/agent/log/`, `/hotkeys` lists the web key bindings, `/changelog` links the repository changelog, `/agents` lists saved sessions from the client's session list.
-- **TUI-only, explicitly not wired:** `/logout`, `/mcp [args]`, `/fast`, `/traces`, `/import`, `/btw`, `/update`, `/fullscreen`, `/quit`, `/rlm-max-depth`, `/heartbeat`, `/heartbeats`. Each produces an explanatory local message rather than silently sending the slash text to the model.
+- `enableSkillCommands` (chat settings, surfaced through `GET /api/chat/settings`) turns `/skill:<name>` entries on; prompts and extension commands always appear when present.
+- Adding a built-in: append to `WEB_BUILTIN_SLASH_COMMANDS`, and either return a new `LocalSlashAction` variant (handle it in `applyLocalSlashAction`'s exhaustive switch) or let it fall through to the engine by returning `null`.
+- Adding a bridge command: extend the `switch` in `web/server/src/handlers/chat-command.ts` with a bridge call; the client side goes through the existing `chatCommand(command, args)` helper and an echo line.
+- Adding an engine session command: add the name to `BACKEND_SESSION_COMMAND_NAMES` in `web/server/src/session-commands.ts` and give it a result text branch in `sessionCommandResultText`; the engine must also accept the command itself (upstream runtime — see the [runtime pin](overview--glossary)).
+- Aliases mirror the TUI's server-side resolution; update `SLASH_COMMAND_ALIASES` alongside `resolveLocalSlashAction` when the upstream list changes.
 
-Results are echoed with `appendLocalMessage`, which adds an assistant-role message with `source: "local"` to the visible transcript. These echoes are never persisted and never sent to the engine; they stand in for the TUI's status/error toasts.
+## Integration with the rest of the system
 
-### Autocomplete catalog
-
-`GET /api/chat/commands` (`web/server/src/handlers/chat-commands.ts`) assembles the catalog server-side:
-
-- A builtin table of ~37 commands (the TUI surface, including TUI-only entries) with `source: "builtin"`.
-- Skill commands as `skill:<name>` with `source: "skill"` and `passThrough: true`, only when the `enableSkillCommands` setting is on.
-- Prompt commands from the resource loader with `source: "prompt"` and `passThrough: true`.
-- Extension commands from each loaded extension's `commands` map with `source: "extension"`.
-- Resource loading is cwd-scoped: `cwdForRequest` maps an optional `projectId` to a canonical path via the project registry, and `PrimeConfig.resourceLoaderFor(cwd)` builds a fresh `DefaultResourceLoader` per call. Loader diagnostics (skills, prompts, extensions) are returned alongside the command list.
-
-The client merges this catalog with its dispatcher in `buildSlashCommands` (`slash-commands.ts`): client builtins always win over API entries with the same name (the server catalog is a short session-command subset in practice), unknown API commands appear as `extension`-category suggestions, and active skill/prompt resources from `GET /api/chat/resources` are added when skill commands are enabled. `useChatCommands` (React Query in `chat-queries.ts`) fetches per active project and feeds `use-chat-workspace-data.ts`, which passes `slashCommands` down to the input bar.
-
-Composer UX: while the input matches `^\/([^\s/]*)$`, the input bar filters the catalog and shows a suggestion menu with keyboard navigation (`web/design/src/components/agents/input-bar.tsx`; `useSlashMatches` in `web/design/src/components/elements/composer.tsx`). Selecting a suggestion calls `onSlashCommandSelect`: `/openui` seeds the composer with its argument hint, commands with an immediate local action dispatch and clear the input, and everything else inserts the command text (with trailing space) for editing. On Enter, `send()` in `web/design/src/components/fleet-pi/chat/fleet-pi-input-bar-state.tsx` gives `onLocalSlashSubmit` first refusal; if it returns `false` the text goes through the regular chat path.
-
-## Key source files
-
-| File | Role |
-| --- | --- |
-| `web/server/src/session-commands.ts` | `parseBackendSessionCommand`, `sessionCommandResultText`, the four backend command names. |
-| `web/server/src/handlers/chat.ts` | Backend-command POST flow: frame suppression, `requestKind`, synthetic `done`. |
-| `web/server/src/handlers/chat-commands.ts` | `GET /api/chat/commands` catalog: builtins, skills, prompts, extensions, diagnostics. |
-| `web/server/src/handlers/chat-command.ts` | `POST /api/chat/command` bridge endpoints for local commands (session, name, context, system-prompt, export, reload, tree, fork, clone). |
-| `web/server/src/prime-bridge.ts` | `prompt` with `waitForIdle` for queued backend commands. |
-| `web/app/src/lib/pi/slash-commands.ts` | Client dispatcher: builtin catalog, aliases, `resolveLocalSlashAction`, `buildSlashCommands`. |
-| `web/app/src/lib/pi/use-local-slash-actions.ts` | Action execution, `/api/chat/command` runner, transcript echoes, fork picker. |
-| `web/app/src/lib/pi/use-pi-chat-messaging.ts` | `requestKind: "session-command"` frame handling during turns and queued submissions. |
-| `web/design/src/components/agents/input-bar.tsx` | Slash suggestion menu rendering and keyboard handling. |
-| `web/design/src/components/fleet-pi/chat/fleet-pi-input-bar-state.tsx` | Submit interception (`onLocalSlashSubmit`) and suggestion selection wiring. |
-
-## Edge cases and known gaps
-
-- `/refine` and `/goal` mutate the session presentation; their visible effects (refinement edit lists, goal status) are documented in [Session presentation](features--session-presentation).
-- A backend command sent while a turn is active queues behind it; the POST stays open until `waitForIdle()` resolves, and the `queue` frame from the main stream reports the pending item.
-- Multi-line input never matches `parseBackendSessionCommand`, so a `/compact` prompt with a newline is sent to the model as plain text.
-- `/import`, `/btw`, `/fast`, `/traces`, `/mcp`, `/heartbeat(s)`, and `/rlm-max-depth` are deliberate stand-ins: they echo guidance instead of executing, to keep the slash text from falling through to the LLM.
-- Server catalog entries cannot override client builtins by design; if the engine gains a command whose name collides with a client builtin, the client wins until the dispatcher is updated.
-
-## Related pages
-
-- [Streaming chat](features--streaming-chat) — the POST/SSE transports these commands ride on.
-- [Session presentation](features--session-presentation) — what `/refine` and `/goal` mutate.
-- [OpenUI artifacts](features--openui-artifacts) — the `/openui` request flow.
-- [Web API](api--web-api) — `/api/chat/commands` and `/api/chat/command` endpoint details.
-- [Web design](packages--web-design) — composer and suggestion menu components.
+Echo messages rely on the chat message model and rendering described in [chat state](packages--web-app--chat-state) and [streaming chat](features--streaming-chat). `/refine` and `/goal` write into [session presentation](features--session-presentation) (refinement records, goal state), which the insights panel and activity list display. `/fork` and `/clone` reuse the fork picker and session resume flow from [projects and sessions](features--projects-and-sessions). `/openui` kicks off the OpenUI artifact pipeline described in [OpenUI artifacts](features--openui-artifacts). Command HTTP endpoints are part of [web API](api--web-api).

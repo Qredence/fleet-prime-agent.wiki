@@ -1,272 +1,136 @@
-# PrimeBridge
+# prime-bridge: the session coordinator
 
-Active contributors: Zachary BENSALEM
+## Active contributors
 
-`PrimeBridge` (`web/server/src/prime-bridge.ts`, 1403 lines) is the central
-server-side session coordinator. Every HTTP handler in
-[web server](packages--web-server) reaches the Prime Agent runtime through the single
-bridge instance created by `getBridge()` in `web/server/src/singleton.ts`
-(pinned on `globalThis` so Vite SSR HMR restarts cannot drop live sessions,
-open dialog promises, or NDJSON subscriptions).
-
-The bridge is a headless client of the public `AgentConnection` seam. The
-daemon is the sole active session writer; the bridge never writes transcripts
-itself. No HTTP, no React: pure TypeScript.
+- Zachary BENSALEM
 
 ## Purpose
 
-- Keep one daemon-backed `AgentConnection` per persisted `sessionId` in an
-  in-memory registry.
-- Dispatch every mapped frame to the per-session [ring buffer](packages--web-server)
-  (SSE replay source) and to live HTTP listeners (NDJSON turn streams).
-- Wire the web dialog registry
-  (`web/server/src/pending-dialogs.ts`) into both in-process
-  `ExtensionUIContext` dialogs and serialized daemon `extension_ui_request`
-  events.
-- Own Fleet-only side state: session presentation persistence, kernel
-  readiness gate, and per-session OpenUI prompt state.
+`PrimeBridge` (`web/server/src/prime-bridge.ts`) is the central server-side session coordinator. It is the translation layer between HTTP handlers and the daemon-backed engine seam: handlers call synchronous-looking bridge methods, the bridge drives `AgentConnection` instances (one per session), and it fans every resulting `ChatStreamEvent` frame out to the ring buffer (SSE replay) and to live stream listeners (NDJSON turn responses).
+
+It owns exactly four concerns:
+
+- daemon-backed `AgentConnection` instances keyed by the persisted `sessionId` (as `BridgeSession` records);
+- the `PendingDialogRegistry` for extension UI questions and the web `ExtensionUIContext` port;
+- Fleet-only presentation sidecars (`PrimeAgentSessionPresentation`) and the managed plan presentation sidecar lifecycle;
+- the kernel readiness gate for the managed IPython kernel.
+
+No HTTP, no React — pure TypeScript. HTTP handlers are its only callers.
 
 ## Key abstractions
 
-| Name | File path | Description |
-| --- | --- | --- |
-| `PrimeBridge` | `web/server/src/prime-bridge.ts` | Class holding sessions, listeners, ring buffers, dialogs, caches, kernel state |
-| `BridgeSession` | `web/server/src/prime-bridge.ts` | Per-session record: connection, sessionId/cwd/sessionPath/projectId, mapper state, UI context, optional connection ops |
-| `BridgeSessionCache` | `web/server/src/prime-bridge.ts` | Sync snapshot (name, thinking level, service tier, system prompt, context usage, tree, isStreaming) behind the sync bridge getters |
-| `createWebUIContext` | `web/server/src/prime-bridge.ts` | `ExtensionUIContext` implementing select/confirm/input/notify/setStatus over `PendingDialogRegistry`; a `Proxy` throws for terminal-only methods |
-| `PendingDialogRegistry` | `web/server/src/pending-dialogs.ts` | Dialog promises keyed by `sessionId + toolCallId` with 60s auto-cancel |
-| `RingBuffer` | `web/server/src/ring-buffer.ts` | Seq-numbered frame buffer (default capacity 500) for `Last-Event-ID` replay |
-| `OpenUIPromptSessionState` | `web/server/src/prime-bridge.ts` | Per-session `{enabled, mode, artifact, prompt}` built by `buildOpenUIPrompt` from web-protocol |
-| `IpythonKernelProvisioner` | upstream `prime-agent` | Used by the kernel readiness gate, one promise per cwd |
-| `PrimeBridgeOptions` | `web/server/src/prime-bridge.ts` | Constructor knobs including the test seams `connectionFactory`, `sessionLister`, `writePresentation` |
+- `PrimeBridge` — the class; constructed once by `getBridge()`.
+- `BridgeSession` — per-session record: `sessionId`, `projectId`, `cwd`, `sessionPath`, `connection`, `mapperState`, `uiContext`, cached `isStreaming`, plus the daemon-specific `setOpenUIPrompt` / `terminate` / `deleteSessionFile` callbacks.
+- `WebAgentConnection` / `WebAgentConnectionFactory` — injectable seam; production uses `createDaemonWebAgentConnection` from [daemon-runtime](packages--web-server--daemon-runtime), tests use `createInProcessTestAgentConnection`.
+- `createWebUIContext` — thin `ExtensionUIContext` exposing only `select` / `confirm` / `input` / `notify` / `setStatus`; a `Proxy` throws `Not available in the web UI` for every other terminal-only method.
+- `PendingDialogRegistry` — dialog promises with 60s default timeout, decoupled from SSE connections.
+- `RingBuffer` — per-session replay memory fed by `#dispatch`.
+- `BridgeSessionCache` — cached `sessionName`, `thinkingLevel`, `serviceTier`, `systemPrompt`, `contextUsage`, tree, and `isStreaming`, refreshed on `session_replaced` / `session_resynced`.
+- `OpenUIPromptSessionState` — per-session OpenUI prompt toggle (`enabled`, `mode`, `artifact`, built by `buildOpenUIPrompt`).
+- `ForkSessionResult`, `CreateSessionOptions`, `PrimeBridgeOptions` — the public option/result types (options include the test seams `connectionFactory`, `sessionLister`, `sessionFileDeleter`).
 
-## Session registry
+## How it works
 
-`#sessions` maps `sessionId → BridgeSession`. A `BridgeSession` carries:
+### Registration and streaming handoff
 
-- `connection: AgentConnection` — the only runtime entry point the bridge
-  routes through; production connections come from
-  [daemon-runtime](packages--web-server--daemon-runtime), test connections from
-  `web/server/src/in-process-test-connection.ts`.
-- `sessionPath` — resolved transcript path (`state.sessionFile`, a hint, or
-  `sessionDirectoryForCwd(cwd)/<sessionId>.jsonl`).
-- `projectId` — assigned through `ProjectRegistry` at registration time.
-- `mapperState` — the per-session `EventMapperState` consumed by the
-  [event mapper](packages--web-server--event-mapper).
-- `openUIPrompt` — the current OpenUI prompt state.
-- Optional connection-level ops forwarded from the factory:
-  `setOpenUIPrompt`, `terminate`, `deleteSessionFile`.
-- `isStreaming` — a mutable flag kept in sync from `agent_start`/`turn_start`
-  (true) and `agent_end`/`turn_end` (false) events; used by synchronous HTTP
-  admission helpers.
+Every session the bridge owns — created, resumed, or forked — passes through `#registerConnection`, which is the heart of the streaming handoff:
 
-`#registerConnection` is the single registration path for create, resume, and
-fork. It: reads initial state and messages, refreshes the cache, loads any
-persisted presentation, builds the mapper state, binds the web UI context,
-subscribes to connection events, pre-creates the ring buffer, and persists the
-initial presentation.
+1. Read connection state, resolve the persisted `sessionPath` (`fallbackSessionPath` synthesizes `<sessionDir>/<sessionId>.jsonl` when the daemon omits it), and assign the session to a project via `getPrimeConfig().projectRegistry`.
+2. Bind the web `ExtensionUIContext` (`webAgent.bindUiContext`).
+3. Build the mapper state: hydrate messages, `refreshCache`, and load the persisted presentation sidecar (`loadManagedPrimePresentation`) so restored sessions keep their artifact cards.
+4. Subscribe to `AgentConnectionEvent`. Each event goes through `mapAgentConnectionEvent` (see [event-mapper](packages--web-server--event-mapper)); emitted `presentation` frames trigger a serialized sidecar write (`#persistPresentation`), and every frame is passed to `#dispatch`.
+5. Pre-create the session's `RingBuffer` so SSE can attach safely.
 
-### Resume and cold paths
-
-- `resumeSessionByPath` reuses a live session owning the same resolved path,
-  validates the transcript exists, and rejects paths outside
-  `sessionDirectoryForCwd(...)` before asking the connection factory.
-- `resumeSessionById` lists daemon sessions, resumes by file, and forks the
-  session into a different project when a `requestedProjectId` does not match
-  the session's recorded project.
-- `getMessages` reads live messages from the connection or, for cold
-  sessions, reconstructs them via `SessionManager.openAsync` +
-  `buildSessionContext()`, then hydrates through
-  `toChatMessagesFromAgentMessages`.
-- `deleteSession` drains pending presentation writes, cancels dialogs,
-  aborts, terminates the daemon worker, deletes the saved session (daemon
-  catalog first), disposes the connection, and removes managed attachments,
-  plan presentations, and the project assignment.
-
-## Frame dispatch
-
-`#dispatch(sessionId, frame)` is the only frame fan-out point:
-
-1. Backfills `sessionId` on `done` frames that lack one.
-2. Pushes the frame into the session's ring buffer (created lazily).
-3. Invokes every registered listener (`addEventListener`), which is how the
-   NDJSON turn stream in `handleChatPost` and the SSE loop in
-   `handleChatEventsGet` receive frames.
+`#dispatch` stamps a session id onto bare `done` frames, pushes into the ring buffer, and calls every registered listener. `POST /api/chat`'s `ReadableStream` and `GET /api/chat/events` both consume through this one fan-out point: the turn stream filters by session id and closes on the terminal `done`/`error` frame, while the SSE route replays from the buffer.
 
 ```mermaid
-graph LR
-    D[daemon connection events] -->|subscribe| SUB[connection listener]
-    SUB -->|extension_ui_request| DLG[#handleDaemonExtensionUiRequest]
-    SUB -->|mapAgentConnectionEvent| M[event-mapper]
-    M -->|ChatStreamEvent frames| DISP[#dispatch]
-    DLG -->|tool-Question signal frames| DISP
-    DISP -->|push| RB[RingBuffer seq frames]
-    DISP -->|notify| L[bridge listeners]
-    L -->|turn frames| POST[POST /api/chat NDJSON]
-    RB -->|Last-Event-ID replay| SSE[GET /api/chat/events SSE]
-    L -->|out-of-turn pushes| SSE
+sequenceDiagram
+    participant H as HTTP handler
+    participant B as PrimeBridge
+    participant C as AgentConnection (daemon worker)
+    participant M as mapAgentConnectionEvent
+    participant RB as RingBuffer
+    participant L as stream listeners (NDJSON + SSE)
+
+    H->>B: createSession / resumeSessionById
+    B->>C: daemon create + attach
+    B->>B: #registerConnection (bind UI, subscribe, sidecar load)
+    H->>B: prompt(sessionId, text, options)
+    B->>C: promptAndWait(text, queueIfBusy)
+    C-->>B: AgentConnectionEvent stream
+    B->>M: mapAgentConnectionEvent(state, event)
+    M-->>B: ChatStreamEvent frames
+    B->>RB: push frame
+    B->>L: listener(sessionId, frame)
+    L-->>H: NDJSON frames, terminal done
+    H->>B: answerDialog (POST /api/chat/question)
+    B->>C: respondToExtensionUiRequest
 ```
 
-The connection subscription also performs bridge-level bookkeeping before
-mapping:
+### Request routing surface
 
-- `extension_ui_request` on connections without a `bindUiContext` goes to
-  `#handleDaemonExtensionUiRequest` (daemon dialogs, below).
-- `compaction_end` deletes managed plan presentations, because compaction
-  shifts the positional `${sessionId}-mN` ids those sidecars key on.
-- `session_replaced` / `session_resynced` refresh `BridgeSessionCache` and
-  sync `isStreaming`.
+Handlers route into these bridge methods:
 
-## Dialog wiring
+- Lifecycle: `createSession`, `resumeSessionByPath`, `resumeSessionById`, `getSession`, `listSessions`, `deleteSession`, `getMessages`, `getPresentation`.
+- Turns: `prompt`, `steer`, `followUp`, `abort`, `setModel`, `setThinkingLevel`.
+- Dialogs: `answerDialog`, `pendingDialogsFor`.
+- Slash-command parity (TUI parity surface): `getContextUsage`, `getSystemPrompt`, `setSessionName` / `getSessionName`, `exportSession` (HTML default, JSONL for `.jsonl` paths), `reloadResources`, `navigateTree` / `getSessionTree`, `forkSession` / `forkSessionIntoProject`.
+- Streaming and health: `replaySince`, `addEventListener`, `ensureKernelReady`, `kernelReadyState`.
+- Artifacts: `upsertPresentationArtifact` (idempotent upsert used by the OpenUI artifact PUT).
 
-Two dialog sources converge on `PendingDialogRegistry`:
+### Command construction and response/error mapping
 
-**In-process UI context.** `createWebUIContext` implements
-`select`/`confirm`/`input` by opening a registry dialog with a fresh
-`toolCallId` and a `tool-Question` signal frame; `notify` and `setStatus`
-become `state` frames. Every other `ExtensionUIContext` member hits a
-`Proxy` trap that throws "Not available in the web UI". The registry promise
-resolves only when `answerDialog` or `cancel` is called, so agent awaits are
-decoupled from SSE connection lifetimes.
+`prompt` is where requests become engine commands:
 
-**Daemon extension requests.** `#handleDaemonExtensionUiRequest` normalizes
-serialized daemon requests: `notify`/`setStatus` become `state` frames
-directly; `select`/`confirm`/`input`/`questions`/`ask_question` open a
-registry dialog keyed by the daemon request id, using
-`normalizeDaemonQuestions` from the [event mapper](packages--web-server--event-mapper) for the
-question payloads. When the dialog settles, the bridge calls
-`connection.respondToExtensionUiRequest(id, {value|confirmed|cancelled})`,
-mapping the answer shape (`choice`, `choices`, `text`, `{answers}`) back to
-the daemon protocol.
+- `parseBackendSessionCommand` recognizes the four upstream session commands (`/compact`, `/refine`, `/goal`, `/autonomous`) so they execute through `connection.promptAndWait` and, when queued behind an active turn, `waitForIdle()` guarantees the HTTP stream emits its terminal frame after the command actually ran.
+- OpenUI prompt state changes are serialized through `#scheduleOpenUIPromptState` (a per-session transition queue): applied before the prompt when idle, deferred to the next safe boundary when streaming, because the daemon protocol pins `appendSystemPrompt` at worker creation.
+- The prompt itself is one call: `connection.promptAndWait(text, { images, streamingBehavior, queueIfBusy: true })`.
 
-`answerDialog(sessionId, toolCallId, answer)` is the HTTP side
-(`POST /api/chat/question`): `skip` cancels, `questions`/`single`/`multi`/
-`text` resolve with the corresponding shape, and unknown shapes cancel so the
-agent loop sees a cancelled dialog rather than hanging.
+Errors surface in two shapes. Transport-level failures become `FleetErrorEnvelope` JSON via `wrapApiHandler` (daemon disconnects map to `NETWORK_DISCONNECTED`). Stream-level failures become `error` frames: the turn stream writes `chatErrorEnvelope(error)` into the NDJSON body, and the mapper attaches envelopes to tool results (`createFleetErrorEnvelope` in [event-mapper](packages--web-server--event-mapper)). Two shape-matches keep bad states friendly: `SESSION_NOT_RESUMABLE_PATTERNS` turns unresumable transcripts into "unknown session" (HTTP 404) instead of a 500, and `isUnresolvedPlaceholderModel` skips carrying the engine's `unknown/unknown` model into a fork.
 
-## Kernel readiness gate
+### Dialogs from the daemon
 
-`ensureKernelReady(cwd)` races `IpythonKernelProvisioner(cwd).ensure()`
-against a 30s timeout (constructor option `kernelTimeoutMs`), one promise per
-resolved cwd. Results are mirrored into `#kernelStateByCwd`
-(`{ok: true}` or `{ok: false, reason}`), which `GET /api/health` reports.
-`createSession` and `handleChatNewPost` prewarm the kernel fire-and-forget;
-session creation never blocks on it, and failures surface on first tool use.
+`#handleDaemonExtensionUiRequest` handles `extension_ui_request` events when no UI context was bound: `notify`/`setStatus` become `state` frames; `select`/`confirm`/`input`/`questions` (and `editor`, treated as input) open a `PendingDialogRegistry` entry, emit a `tool-Question` signal frame, and route the browser's answer back via `connection.respondToExtensionUiRequest` (cancelling on timeout or failure). When the UI context is bound (daemon path binds it), the same dialog primitives are served by `createWebUIContext`, which goes through the same registry. `answerDialog` maps `ChatQuestionAnswer` kinds (`skip`, `questions`, `single`, `multi`, `text`) onto registry answers.
 
-## Session presentation persistence
+### Forks and session deletion
 
-The bridge persists `PrimeAgentSessionPresentation` (web-protocol type) to
-`session-artifacts/<sessionId>/presentation.json` next to the transcript
-store, using `writeManagedPrimePresentation` from
-`web/server/src/prime-agent-presentation.ts`.
+- `forkSession(sessionId, entryId, position)` mirrors the upstream runtime fork: resolve the tree entry, open a side `SessionManager` on the source transcript, `createBranchedSession(targetLeafId)` (or a fresh session parented on the source when nothing is recorded), `flushNow()` so a user-only fork is durable before the daemon becomes the sole writer, then build a new daemon connection carrying the source's model/thinking/service tier, and copy plan presentations whose `${sessionId}-mN` ids still exist in the fork.
+- `forkSessionIntoProject` uses `SessionManager.forkFrom` into the target project's session directory; used by cross-project session copies and by `resumeSessionById` when a requested project differs from the session's current one.
+- `deleteSession` bumps the presentation generation so in-flight sidecar writes stop, cancels all dialogs with reason `server-shutdown` (turn aborts use `user-abort`), aborts the turn, terminates the daemon worker (`kill`), deletes the persisted session through the daemon catalog, disposes the connection, removes ring buffers/caches, and deletes managed attachments and plan presentations. A listed-but-unresumable transcript is deleted directly through `deleteDaemonSavedSession` so a broken entry can never become undeletable.
 
-- `#persistPresentation` serializes writes per session through a promise
-  chain guarded by a generation counter: stale writes (session path changed
-  or generation bumped, e.g. by `deleteSession`) are skipped.
-- Persistence failures emit one `state` frame per session warning that Fleet
-  details could not be saved; the transcript itself is unaffected.
-- `upsertPresentationArtifact` is the idempotent HTTP entry for durable
-  artifacts (OpenUI HTML from `PUT /api/chat/openui-artifact`): same artifact
-  content short-circuits, otherwise it bumps `revision`, persists, and
-  dispatches a `presentation` frame.
-- `initialPresentationForSession` rebuilds `userBash` entries plus matching
-  bash artifacts from persisted `bashExecution` transcript messages when no
-  saved presentation exists, using deterministic ids from
-  `stablePresentationId`.
+### Presentation sidecar durability
 
-## OpenUI prompt state
-
-Each session tracks `OpenUIPromptSessionState`
-(`{enabled, mode, artifact, prompt}`). The mode resolves from the chat mode
-and plan action: `execute` → `plan-execution`, `refine` → `plan`, otherwise
-the requested mode or `agent`. `prompt(text, ...)` compares the requested
-state against the session state and, when it changed, awaits
-`#scheduleOpenUIPromptState` — a per-session promise chain that applies the
-reconfiguration at an idle boundary. Applying the state calls the
-connection-level `setOpenUIPrompt` (daemon connections reopen the worker;
-the test adapter mutates `appendSystemPrompt` in place) and rewrites the
-cached system prompt so `/system-prompt` reflects the active prompt text.
-
-## Synchronous surface and caches
-
-`AgentConnection` is async, but several handlers need synchronous answers
-(admission checks, `/context`, `/system-prompt`, `/name`). `#caches` holds a
-`BridgeSessionCache` per session, refreshed by `refreshCache`
-(`getState` + `getSystemPrompt` + `getSessionStats` + `getSessionTree` in
-parallel) at registration and on every `session_replaced`/`session_resynced`.
-`setSessionName` updates the cache immediately and pushes the name to the
-connection fire-and-forget.
-
-## Forking
-
-`forkSession(sessionId, entryId, position)` mirrors the TUI's runtime fork
-without in-place replacement: the source stays live in `#sessions` and the fork
-registers under its new id. Flow:
-
-1. `waitForIdle` on the source, resolve the entry from `getSessionTree`
-   (`before` needs a user-message entry and captures its text; `at` uses the
-   entry itself as the target leaf).
-2. Open a side `SessionManager` on the source transcript and
-   `createBranchedSession(targetLeafId)` (or create a fresh session parented
-   on the source when no entries exist), then `flushNow()` so the fork is
-   durable before daemon handoff.
-3. Open a connection over the forked path, carry model/thinking/service-tier
-   (skipping the `unknown/unknown` placeholder model, which would make
-   `setModel` throw), and register it.
-4. Copy managed plan presentations with rewritten positional message ids.
-
-`forkSessionIntoProject` forks a full persisted history into another
-registered project's cwd/session store via `SessionManager.forkFrom`, carries
-model state, copies the presentation, and returns the new session id.
-
-## Slash-command surface
-
-TUI parity methods used by `POST /api/chat/command`:
-`getContextUsage`, `getSystemPrompt`, `setSessionName`/`getSessionName`,
-`exportSession` (HTML default, JSONL when the path ends in `.jsonl`),
-`reloadResources`, `navigateTree` (also invalidates plan sidecars),
-`getSessionTree`. Backend session commands sent through `prompt`
-(`/compact`, `/refine`, `/goal`, `/autonomous`) are parsed by
-`web/server/src/session-commands.ts` and executed by the upstream session.
+`#persistPresentation` chains writes per session (`#presentationWrites`) with a generation counter (`#presentationGenerations`) that session deletion bumps, so a stale write can never resurrect a deleted session's sidecar. The first write failure per session emits a one-time `state` frame warning that Fleet session details could not be saved — the transcript itself is safe in the daemon. Compaction and tree navigation intentionally invalidate plan sidecar records (`deleteManagedPlanPresentationsForSession`) because compaction rewrites the positional `${sessionId}-mN` ids the records key on.
 
 ## Integration points
 
-- [HTTP handlers](packages--web-server--http-handlers) — the only callers.
-- [Event mapper](packages--web-server--event-mapper) — `mapAgentConnectionEvent` runs inside the
-  subscription; the bridge persists any emitted `presentation` frame.
-- [Daemon runtime](packages--web-server--daemon-runtime) — production `connectionFactory`;
-  tests inject `createInProcessTestAgentConnection` or fakes via
-  `PrimeBridgeOptions.connectionFactory` and `sessionLister`.
-- [Web protocol](packages--web-protocol) — `ChatStreamEvent`, `ChatMessage`,
-  presentation types, `buildOpenUIPrompt`.
+- [HTTP handlers](packages--web-server--http-handlers) — the only callers of the bridge, all imported from `getBridge()`.
+- [daemon-runtime](packages--web-server--daemon-runtime) — supplies the production `connectionFactory`, `sessionLister`, and `sessionFileDeleter`.
+- [event-mapper](packages--web-server--event-mapper) — `createEventMapperState` / `mapAgentConnectionEvent` per registered session.
+- [chat protocol](packages--web-protocol) — `ChatStreamEvent` frames dispatched outward; `ChatQuestionAnswer` coming in.
+- [streaming chat](features--streaming-chat) — the NDJSON + SSE consumption of the bridge's fan-out.
+- [session presentation](features--session-presentation) — the sidecar format this bridge persists and emits.
+- [projects and sessions](features--projects-and-sessions) — project assignment on register, fork-into-project, unassign on delete.
+- [managed kernels](features--managed-kernels) — `ensureKernelReady` gate over `IpythonKernelProvisioner`.
 
 ## Entry points for modification
 
-- New bridge-level session action: add a method on `PrimeBridge`, expose it
-  through a handler, and cover it in
-  `web/server/src/__tests__/prime-bridge.test.ts` (703 lines; uses the
-  in-process test adapter, no real providers).
-- New dialog kind: extend `PendingDialog.kind`, `createWebUIContext`, and the
-  daemon request switch in `#handleDaemonExtensionUiRequest`.
-- New sidecar state: persist through `#persistPresentation` (generation-
-  guarded) rather than ad-hoc file writes.
-- Debugging: `PRIME_BRIDGE_DEBUG=1` writes connection events and prompt
-  admission to stderr.
+- Adding a session-level action: add a method near the "Session actions" section, keep it synchronous from the handler's perspective, and reuse `#requireSession` for the unknown-session error contract.
+- Changing what happens on connection events: the `subscribe` callback inside `#registerConnection` (cache refresh, `isStreaming` tracking, compaction invalidation, `PRIME_BRIDGE_DEBUG=1` stderr tracing).
+- Dialog behavior: `createWebUIContext` + `#handleDaemonExtensionUiRequest` + `PendingDialogRegistry` options (`dialogTimeoutMs`).
+- Fork semantics: `forkSession` / `forkSessionIntoProject`; both must keep the plan presentation copy step.
+- Test doubles: `PrimeBridgeOptions` seams (`connectionFactory`, `sessionLister`, `sessionFileDeleter`, `writePresentation`) — production always uses the shared daemon.
 
 ## Key source files
 
-| File | Notes |
+| File | Purpose |
 | --- | --- |
-| `web/server/src/prime-bridge.ts` | The bridge itself |
-| `web/server/src/singleton.ts` | `getBridge()` / `setBridgeForTests` / `resetBridgeForTests` |
-| `web/server/src/pending-dialogs.ts` | Dialog registry with timeout auto-cancel |
-| `web/server/src/ring-buffer.ts` | Frame buffer backing SSE replay |
-| `web/server/src/prime-agent-presentation.ts` | `presentation.json` read/write + stable ids |
-| `web/server/src/managed-plan-presentations.ts` | Plan sidecar load/upsert/fork-copy |
-| `web/server/src/session-commands.ts` | Backend session command parsing |
-| `web/server/src/__tests__/prime-bridge.test.ts` | Bridge parity suite |
-| `web/server/src/__tests__/pending-dialogs.test.ts` | Dialog registry suite |
-
-Back to [web server](packages--web-server). See also
-[streaming chat](features--streaming-chat) for browser-side frame
-consumption.
+| `web/server/src/prime-bridge.ts` | The `PrimeBridge` coordinator, `BridgeSession`, web UI context, fork/delete logic. |
+| `web/server/src/pending-dialogs.ts` | `PendingDialogRegistry`: open/answer/cancel dialog promises with timeout frames. |
+| `web/server/src/daemon-runtime.ts` | The `WebAgentConnection` factory and daemon reconfiguration the bridge holds. |
+| `web/server/src/event-mapper.ts` | Event-to-frame translation invoked by the bridge's subscription. |
+| `web/server/src/prime-agent-presentation.ts` | Sidecar load/write, `stablePresentationId`, `upsertArtifact`. |
+| `web/server/src/managed-plan-presentations.ts` | Plan sidecar load/upsert/delete/fork-copy. |
+| `web/server/src/managed-attachments.ts` | Attachment storage the bridge's sessions reference. |
+| `web/server/src/session-commands.ts` | `parseBackendSessionCommand` / `sessionCommandResultText`. |
+| `web/server/src/singleton.ts` | `getBridge()` and test reset/set helpers. |
