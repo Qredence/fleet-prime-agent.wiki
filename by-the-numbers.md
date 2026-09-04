@@ -1,30 +1,111 @@
 # By the numbers
 
-Fleet Prime Agent is a 386-day-old repository carrying 4,672 commits from 232 human contributors — every figure below was measured directly on `origin/main` as of Aug 31, 2026.
+Data collected on 2026-09-04 from the tracked `main` checkout at
+`dda4bb51038be47b1c3d4c1472e2446baa95eac7`. Source counts cover the `src/`
+directories under `web/app`, `web/design`, `web/protocol`, and `web/server`,
+plus `packages/fleet-web/bin` and `scripts`. Generated files and tests are
+counted separately.
+
+## Size
 
 | Metric | Value |
 | --- | --- |
-| Total commits on main | 4,672 |
-| First commit | Aug 9, 2025 — "Initial monorepo setup with npm workspaces and dual TypeScript configuration" |
-| Latest commit | Aug 31, 2026 — PR #100, CircleCI trusted publishing |
-| Repository age | 386 days |
-| Merge commits | 187 |
-| Commits referencing a pull request | 1,006 |
-| Human contributors | 232 (of 234 authors; the 2 bot accounts excluded) |
-| Commits authored by humans | 4,540 (97%) |
-| Top contributor | Mario Zechner — 3,063 commits (66%) |
-| Source files (TypeScript/TSX/MJS, non-test) | 415 |
-| Source lines | 68,675 |
-| Largest source area | `web/design/src` — 261 files, 43,490 lines (63% of all source) |
-| Test files | 50 files, 9,500 lines (`web/app` 24, `web/server` 26) |
-| Playwright smoke specs | 2 (`web/app/playwright/`) |
-| Workspace packages | 5 (`packages/fleet-prime`, `web/app`, `web/design`, `web/protocol`, `web/server`) |
-| Lines in `pnpm-lock.yaml` | 12,114 |
-| Pinned engine runtime | prime-agent 0.8.1, checksum-pinned tarball (`PRIME_AGENT_RUNTIME.json`) |
-| npm releases | 5 version tags (v0.1.0 through v0.5.0) |
-| CI definitions | 3 GitHub Actions workflows plus 1 CircleCI config |
-| Planned wiki pages | 56 across 10 sections (19 written before this data set) |
+| Production code files | 446 |
+| Production code lines | 74,512 |
+| Test files | 58 |
+| Test lines | 11,957 |
+| All counted TypeScript, TSX, JavaScript, and MJS lines | 86,469 |
+| Workspace packages | 5 |
+| Tracked repository files | 599 |
+| Root lockfile lines | 12,000+ |
+| Node runtime floor | `>=22.12.0` |
+| Pinned Prime Agent runtime | `0.9.1` |
 
-## What the numbers say
+Production lines by language:
 
-The commit count is dominated by the upstream engine's development history that this repository carries: Mario Zechner alone accounts for 66% of all commits, and the Fleet-specific surface (`web/`, `packages/`, `scripts/`) has been touched by 229 different humans. The product itself is young — the pnpm unification, the first npm publish of `@qredence/fleet`, and the CircleCI release pipeline all landed on Aug 31, 2026, and all five version tags exist because of that final push. The codebase is compact (415 source files, about 68,675 lines) and unusually test-light for its size (50 test files), with the design system as the heavyweight at 63% of all source lines. The single 12,114-line lockfile is itself a monument to the pnpm unification: one dependency graph where there used to be two.
+```mermaid
+xychart-beta
+    title "Production lines by language"
+    x-axis ["TypeScript", "TSX", "MJS", "JavaScript"]
+    y-axis "Lines" 0 --> 45000
+    bar [28577, 40355, 5490, 90]
+```
+
+| Area | Production files | Production lines | Test files | Average production file |
+| --- | ---: | ---: | ---: | ---: |
+| `web/app/src` | 70 | 8,848 | 27 | 126 lines |
+| `web/design/src` | 276 | 45,533 | 0 | 165 lines |
+| `web/protocol/src` | 17 | 4,487 | 0 | 264 lines |
+| `web/server/src` | 53 | 9,000 | 28 | 170 lines |
+| `packages/fleet-web/bin` | 1 | 48 | 0 | 48 lines |
+| `scripts` | 29 | 6,596 | 3 | 227 lines |
+
+The design package contains 61% of the counted production lines. The server
+and app packages carry most of the focused behavioral tests; protocol and
+design contracts are also checked by package scripts and rendering checks.
+
+## Activity
+
+The repository has 4,685 commits on `origin/main`, from the initial
+2025-08-09 monorepo commit through 2026-09-04. The latest 90 days contain 623
+commits. The monthly totals below include the current partial month.
+
+| Month | Commits |
+| --- | ---: |
+| 2025-12 | 872 |
+| 2026-01 | 1,224 |
+| 2026-02 | 377 |
+| 2026-03 | 418 |
+| 2026-04 | 456 |
+| 2026-05 | 146 |
+| 2026-06 | 184 |
+| 2026-07 | 192 |
+| 2026-08 | 258 |
+| 2026-09, through 09-04 | 11 |
+
+Recent commit counts by area, measured over the same 90-day window:
+
+| Area | Commits touching the area |
+| --- | ---: |
+| `web/app` | 49 |
+| `web/design` | 48 |
+| `web/server` | 39 |
+| `scripts` | 38 |
+| `web/protocol` | 31 |
+| `packages/fleet-web` | 2 |
+
+The largest current production files are:
+
+| Lines | File |
+| ---: | --- |
+| 2,151 | `web/server/src/prime-bridge.ts` |
+| 2,007 | `web/server/src/event-mapper.ts` |
+| 1,290 | `web/design/src/components/registry/beui/agents/ai-sidebar.tsx` |
+| 1,186 | `web/design/src/components/registry/beui/motion/animated-sidebar.tsx` |
+| 1,009 | `web/protocol/src/openui-signatures.ts` |
+| 951 | `web/design/src/components/openui/openui-library.tsx` |
+| 856 | `web/app/src/lib/pi/use-pi-chat.ts` |
+| 834 | `scripts/edit-tool-stats.mjs` |
+
+## Bot-attributed commits
+
+At least 132 of the 4,685 `origin/main` commits, or 2.8%, have a bot-like
+author identity: 91 from `github-actions[bot]` and 41 from
+`dependabot[bot]`. This is a lower bound. Inline coding assistants and
+human-authored commits produced with AI help leave no reliable marker in Git
+history.
+
+## Complexity
+
+The average-file column above shows where code is concentrated. Import-depth
+analysis is not a repository quality gate, so this snapshot uses the
+largest-file list and the package boundaries as practical complexity signals.
+The two largest files, `prime-bridge.ts` and `event-mapper.ts`, are the main
+places where runtime lifecycle, event normalization, and browser presentation
+meet. Changes in those files should include focused server tests and, when
+the wire contract changes, browser validation.
+
+For the architectural explanation behind these numbers, read
+[architecture](overview--architecture). The maintenance implications of
+the largest files and stale contracts are listed in
+[cleanup opportunities](cleanup-opportunities).

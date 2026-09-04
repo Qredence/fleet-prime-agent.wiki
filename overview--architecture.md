@@ -1,74 +1,124 @@
 # Architecture
 
-Fleet Prime Agent is a three-tier local application: a browser client, a local server that owns engine sessions, and the upstream Prime Agent daemon. Everything ships as one npm package, `@qredence/fleet`, whose launcher starts the server and serves the bundled client.
+Fleet Prime is a product and adapter layer over a pinned stock Prime Agent
+runtime. The browser communicates with Fleet through typed HTTP, NDJSON, and
+SSE. Runtime-specific objects, daemon operations, and executable callbacks
+stay in `web/server`, as required by `ARCHITECTURE.md`.
+
+## System shape
 
 ```mermaid
 graph LR
-    subgraph Browser
-        APP[web/app client]
-    end
-    subgraph Local server ["web/server (launcher process)"]
-        SRV[HTTP handlers + streams]
-        BR[prime-bridge]
-        DR[daemon-runtime]
-    end
-    subgraph Engine
-        DAEM[prime-agent daemon]
-        TOOLS[Tools: shell, files, browser]
-    end
-
-    APP -- "HTTP: NDJSON turns + SSE events" --> SRV
-    SRV --> BR
-    BR <--> DR
-    DR -- "JSON daemon protocol" --> DAEM
-    DAEM --> TOOLS
+    Browser["Browser React UI<br/>web/app"] -->|"HTTP / NDJSON / SSE"| Routes["TanStack Start API routes<br/>web/app/src/routes/api"]
+    Routes -->|"typed handler delegation"| Server["Fleet server adapter<br/>web/server"]
+    Server -->|"AgentConnection / daemon API"| Runtime["Pinned Prime Agent runtime"]
+    Server -->|"ChatStreamEvent"| Protocol["Browser-safe protocol<br/>web/protocol"]
+    Protocol --> Browser
+    Browser -->|"presentation components"| Design["Fleet design system<br/>web/design"]
+    Design --> Browser
+    Launcher["@qredence/fleet launcher<br/>packages/fleet-web"] -->|"starts"| Runtime
 ```
 
-## Workspace packages
+`web/app` and `web/design` must not import `prime-agent`,
+`@earendil-works/pi-agent-core`, `@earendil-works/pi-ai`, or
+`@earendil-works/pi-tui`. The executable boundary is checked by
+`scripts/check-web-boundaries.mjs`.
 
-The repo is a pnpm 11 workspace with a single root `pnpm-lock.yaml` (the npm-era split was unified in PR #89; recovery steps if it regresses are in `docs/guides/web-interface.md`).
+## Ownership boundaries
 
-| Package | Import name | Responsibility |
-| --- | --- | --- |
-| `web/app` | `@prime-agent/web` | TanStack Start client: routing, chat UI, workspace views, settings |
-| `web/design` | design system | Reusable components, hooks, and styles consumed by `web/app` |
-| `web/server` | `@prime-agent/web-server` | Handler library the client's API routes mount; the only place that imports `prime-agent` |
-| `web/protocol` | protocol package | Zod-typed contracts shared by client and server |
-| `packages/fleet-prime` | `@qredence/fleet` | Published launcher: bins `fleet-agent`/`fleet-prime`, bundles `dist/web` |
+### Browser application
 
-Hard boundaries (enforced by review and tooling, documented in `AGENTS.md`):
+`web/app/src/routes/index.tsx` mounts the chat workspace at `/`.
+`web/app/src/routes/__root.tsx` creates the document shell, React Query
+provider, motion runtime, toaster, and not-found page. Files under
+`web/app/src/routes/api/` are server-only route wrappers; browser feature code
+uses `web/app/src/lib/pi/chat-client.ts` and `web/app/src/lib/pi/chat-fetch.ts`
+instead of runtime imports.
 
-- Browser code (`web/app`, `web/design`) talks HTTP only. It never imports `prime-agent`; `web/server` is the sole bridge.
-- The engine is never vendored. `scripts/check-prime-agent-runtime.mjs` verifies the pinned tarball (`PRIME_AGENT_RUNTIME.json`, engine 0.8.1 from Qredence's R2 mirror) before builds and releases.
-- No inline imports in the client except lazy chunk boundaries required by the bundle contract.
+### Server adapter
 
-## Data flow of a chat turn
+`web/server/src/prime-bridge.ts` owns live session coordination, connection
+listeners, stream dispatch, dialogs, forks, and Fleet presentation sidecars.
+`web/server/src/daemon-runtime.ts` starts or attaches to the local daemon and
+creates the supported connection. `web/server/src/event-mapper.ts` converts
+upstream events into protocol frames and sanitizes fields at the browser
+boundary.
+
+### Protocol
+
+`web/protocol/src/chat-protocol.ts` and
+`web/protocol/src/fleet-contract.ts` define the wire vocabulary.
+`web/protocol/src/schemas/` contains the request and response schemas. The
+protocol package is shared by the server and browser so that those layers do
+not recreate event shapes independently.
+
+### Presentation
+
+`web/design/src/components/product/fleet-pi/` contains the Fleet workspace
+surface. It renders chat, the session sidebar, right panels, settings, tool
+cards, and OpenUI artifacts. It consumes protocol projections and callbacks;
+it does not own Prime Agent lifecycle semantics.
+
+### Distribution
+
+`packages/fleet-web/bin/fleet-prime.mjs` resolves the installed runtime and
+bundled web launcher. `packages/fleet-web/package.json` exposes the
+`fleet-agent` and `fleet-prime` commands. The release pin is defined only by
+`PRIME_AGENT_RUNTIME.json` and synchronized package references.
+
+## Request and event flow
 
 ```mermaid
 sequenceDiagram
-    participant B as Browser (web/app)
-    participant S as Server (web/server)
-    participant D as Daemon (prime-agent)
-    B->>S: POST /api/chat (chat protocol)
-    S->>D: bridge command (daemon protocol)
-    loop streaming
-        D-->>S: session events (tool calls, output, reasoning)
-        S-->>S: event-mapper normalizes to chat protocol
-        S-->>B: NDJSON frame (turn stream) + SSE event (ring-buffered for replay)
-    end
-    D-->>S: turn complete
-    S-->>B: final status
+    participant B as Browser
+    participant R as API route
+    participant H as web/server handler
+    participant P as PrimeBridge
+    participant D as Prime daemon
+    B->>R: HTTP request or EventSource connection
+    R->>H: dispatch method to handle* function
+    H->>P: resolve session and validate input
+    P->>D: create, resume, prompt, steer, abort, or catalog request
+    D-->>P: upstream connection events
+    P-->>H: mapped ChatStreamEvent frames
+    H-->>B: NDJSON response or SSE event
+    B->>B: reduce frames into chat and panel state
 ```
 
-Session events stream from the daemon through `event-mapper.ts`, which converts engine-specific events into the typed chat protocol, and out to the browser two ways: the active turn is an NDJSON stream on `POST /api/chat`, while the SSE channel `GET /api/chat/events` (fed from a ring buffer, replayable via `Last-Event-ID` with `sse-replay.ts`) keeps every client's view current and lets reconnecting clients catch up without re-running turns. The HTTP routes themselves live in `web/app/src/routes/api/` (TanStack Start file routes), which mount the handler functions `web/server` exports. The client renders normalized events as streaming tool cards, artifacts, and session presentations.
+An active `POST /api/chat` response is authoritative for the submitted turn.
+`GET /api/chat/events` carries out-of-turn updates, pending interactions,
+presentation changes, and replay. `web/server/src/ring-buffer.ts` bounds
+replay; `web/server/src/sse-replay.ts` filters frames that should be replayed.
+If a cursor is too old, the server sends a resync state and the browser
+rehydrates the session.
 
-## Build and release shape
+## Session and presentation ownership
 
-`scripts/build-web-release.mjs` builds the client (Vite 8 / rolldown, subject to the eager-graph bundle contract) and bundles the server with esbuild into `packages/fleet-prime/dist/web`. The published package pins its runtime deps as tarball URLs from `PRIME_AGENT_RUNTIME.json`, so an install pulls the exact engine build. See [release pipeline](deployment--release-pipeline).
+Prime Agent owns the runtime session, transcript, provider state, queue, and
+daemon worker. Fleet owns project registration, live bridge state, pending
+dialogs, bounded replay, and validated presentation sidecars. The general
+presentation record is persisted by
+`web/server/src/prime-agent-presentation.ts`; plan cards use
+`web/server/src/managed-plan-presentations.ts`.
 
-## CI layout
+Presentation state is not a second transcript. It is joined to hydrated
+messages by the browser. Raw detailed model reasoning is not emitted as a
+normal message part, copied, exported, or used as an assistant-text fallback.
+The mapper emits only controlled, typed lifecycle summaries. The privacy and
+compatibility rules are detailed in `docs/reference/adapter-contract.md`.
 
-- GitHub Actions: `ci.yml` (build + check, web tests) on pushes and PRs to main, `nightly-sanity.yml`, `changelog-fragment.yml` for PRs, Dependabot with a 7-day cooldown (`minimumReleaseAge: 10080` minutes).
-- CircleCI: `ci` workflow mirrors the checks; the `release` workflow is triggered by `v*` tags and performs the npm publish (OIDC trusted publishing) and the GitHub release.
+## Runtime pin
 
-See [how we monitor](how-to-monitor) for health checks, and [design decisions](background--design-decisions) for the rationale behind the boundaries above.
+`PRIME_AGENT_RUNTIME.json` records the Prime Agent tarball and SHA-256. Direct
+references in `web/server/package.json`,
+`packages/fleet-web/package.json`, `pnpm-workspace.yaml`, and
+`pnpm-lock.yaml` must stay aligned. The runtime check in
+`scripts/check-prime-agent-runtime.mjs` enforces this relationship.
+
+## Further reading
+
+- [Getting started](overview--getting-started) covers the supported local commands.
+- [Packages](packages) maps code ownership.
+- [Streaming chat](features--streaming-chat) explains the two transports.
+- [The adapter contract](api) links to endpoint and compatibility
+  details.

@@ -36,4 +36,13 @@ QA is interactive/manual verification only: it never runs vitest, lint, typechec
 
 ## TUI testing in tmux
 
-For driving Prime Agent's interactive mode in a controlled terminal, follow `docs/guides/tmux-testing.md`: create a dedicated session (`tmux new-session -d -s prime-agent-test -x 80 -y 24`), start the CLI, interact with `tmux send-keys`, capture with `tmux capture-pane -t prime-agent-test -p`, and clean up with `tmux kill-session`. One caution the guide is explicit about: you are often running inside a tmux session yourself, so never kill sessions blindly.
+For driving Prime Agent's interactive mode in a controlled terminal, follow
+`docs/guides/tmux-testing.md`: create a dedicated session
+(`tmux new-session -d -s prime-agent-test -x 80 -y 24`), start the CLI, interact
+with `tmux send-keys`, capture with
+`tmux capture-pane -t prime-agent-test -p`, and clean up with
+`tmux kill-session`. One caution the guide is explicit about: you are often
+running inside a tmux session yourself, so never kill sessions blindly.
+
+See [debugging](how-to-contribute--debugging) for failure-oriented test selection and
+reproduction steps.

@@ -1,14 +1,33 @@
 # Fun facts
 
-Verifiable oddities from the codebase, the config, and the history.
+Verifiable oddities from the current source tree and Git history.
 
-- **The bundle ratchet is measured to the byte.** `web/app/scripts/check-bundle-budget.mjs` accepts an eager graph of exactly 352,192 bytes gzip, hard-caps it at 450 KB (460,800 bytes), allows at most 5% growth (factor 1.05), and requires the route entry to stay at least 30% smaller than a frozen 1,058,534-byte baseline.
-- **Named chunks are banished from the eager graph.** The same script fails the build if `openui-renderer`, `settings-dialog`, `markdown-code`, `artifacts-panel`, `resources-panel`, `session-insights-panel`, or `workspace-panel` appear in the welcome route's eager graph — or if any eager file contains Recharts or Shiki implementation code.
-- **The engine is never vendored, only checksum-pinned.** `PRIME_AGENT_RUNTIME.json` pins prime-agent 0.8.1 as a tarball URL plus SHA-256, hosted on Qredence's R2 mirror; the published npm package installs it as a dependency and Fleet never republishes it. The vendored copy was removed on Aug 27, 2026 (commit b31d4d8a5).
-- **The published version field is a placeholder.** `packages/fleet-prime/package.json` sits at `"version": "0.1.0"` at rest; CircleCI stamps the real version from the tag at release time (`VERSION="${CIRCLE_TAG#v}"`, then `pnpm version --no-git-tag-version`).
-- **`PI_TOOL_RENDERERS` is intentionally empty.** The exported `Record<string, ComponentType>` in `web/design/src/components/product/fleet-pi/pi/tool-renderers.tsx` contains nothing on purpose: prime-agent's native tools (ipython, edit, bash) are rendered by specialised components, and the empty table exists only so the chat shell's existing wiring type-checks.
-- **Keybindings must never be hardcoded.** The repo rules require every keybinding to be configurable, with defaults centralized in `DEFAULT_FLEET_PANEL_KEYBINDINGS` (`web/app/src/lib/pi/panel-keybindings.ts`) — hardcoded key checks are explicitly forbidden.
-- **Agents are forbidden from running `pnpm run dev:web`, `pnpm run build`, or `pnpm test`.** Release builds are authorized-only, and the release smoke test (`scripts/check-web-release.mjs`) packs the package, installs it in isolation, boots it, and probes HTTP before anything publishes.
-- **The wiki directory is gitignored.** `droid-wiki/` appears in `.gitignore` (line 53); the wiki is generated, not hand-maintained, and the previous wiki in git history predates the pnpm unification and npm publishing.
-- **The dependency cooldown is 7 days written in minutes.** `pnpm-workspace.yaml` sets `minimumReleaseAge: 10080`, mirrored by the Dependabot cooldown; the file's comment notes it "was the root .npmrc min-release-age=7" before the pnpm unification.
-- **The version tags tell on themselves.** All five `v*` tags point into the 2026 line, and v0.1.0's target commit (Aug 15, 2026) is dated after v0.2.0's (Jun 23, 2026) — the tags were laid down while the release pipeline was being rebuilt, not at each version's development time.
+- **The bundle budget is a ratchet.** `web/app/scripts/check-bundle-budget.mjs`
+  requires one route entry, at least a 30% gzip reduction from a
+  1,058,534-byte baseline, and an eager graph no larger than 450 KiB or 5%
+  above the accepted 352,192-byte graph.
+- **The right rail has six registered panels.**
+  `web/design/src/components/product/fleet-pi/layout/right-panel-registry.tsx`
+  registers Resources, Workspace, Artifacts, REPL, Subagents, and Session
+  insights. Subagents is available through session navigation but is hidden
+  from the normal launcher.
+- **The longest runtime-facing files are not UI files.**
+  `web/server/src/prime-bridge.ts` is 2,151 lines and
+  `web/server/src/event-mapper.ts` is 2,007 lines. Together they contain the
+  session coordination and runtime-to-browser projection where most adapter
+  complexity lives.
+- **The engine is a dependency, not a vendored directory.**
+  `PRIME_AGENT_RUNTIME.json` pins `prime-agent` 0.9.1 to a tarball and
+  SHA-256. Both `web/server/package.json` and
+  `packages/fleet-web/package.json` consume the same release-family tarballs.
+- **The source installer protects an existing upstream CLI.**
+  `install.sh` checks whether `prime-agent` is already on `PATH`, reports its
+  location, and leaves it untouched while installing the separate
+  `fleet-agent` shim.
+- **A queue delete has an optimistic-concurrency guard.**
+  `web/server/src/handlers/chat-queue.ts` requires the target lane, index, and
+  expected text. If the queue changed between rendering and deletion, the
+  operation can be rejected instead of removing a different message.
+
+The measured file counts and churn data are in
+[by the numbers](by-the-numbers).

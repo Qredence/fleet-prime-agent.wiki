@@ -2,104 +2,142 @@
 
 **Active contributors:** Zachary BENSALEM, Mario Zechner
 
-The decisions behind the current architecture, each with the alternatives that were on the table and the trade-offs accepted. Rationale is mined from `docs/guides/web-interface.md`, `docs/guides/upstream-runtime.md`, `docs/guides/releasing.md`, `web/app/ARCHITECTURE.md`, commit messages, and the code.
+These decisions explain why the current Fleet code is split across packages
+and why several boundaries are enforced by scripts and schemas.
 
-## Handler-functions server mounted by client routes
+## Framework-free handlers mounted by client routes
 
-**Decision.** `web/server` exports framework-free `Request → Response` handler functions; `web/app`'s TanStack Start file routes are thin wrappers that mount them (e.g. `web/app/src/routes/api/health.ts` imports `handleHealthGet` from `@prime-agent/web-server` and wires `GET`).
+**Decision.** `web/server` exports `Request`-to-`Response` handlers, while
+TanStack Start route files in `web/app/src/routes/api/` only mount those
+handlers.
 
-**Alternatives.** A separate Express/Fastify process with its own port; or implementing handlers directly in the app package.
+**Alternatives.** Run a separate Express/Fastify service, or implement HTTP
+logic directly in the app package.
 
-**Trade-offs.** The handlers are host-agnostic: the same functions run under the Vite dev server, under the release launcher's Node `http` server, and in tests, with no second process, no second port, and no proxying. The cost is a boilerplate route file per endpoint plus the discipline that `web/app` never imports `prime-agent` — only the exported handlers.
+**Trade-off.** The same handlers run under Vite, the packaged Node launcher,
+and deterministic tests. The cost is one thin route file per endpoint and a
+strict rule that browser code cannot import the execution runtime.
 
-**Status.** Still believed right. Revisit only if a handler genuinely needs host capabilities TanStack Start cannot express.
+## Stock runtime tarball instead of a vendored fork
 
-## Engine as a pinned tarball, not a vendored fork
+**Decision.** Fleet consumes the stock Prime Agent release tarball recorded in
+`PRIME_AGENT_RUNTIME.json`. The current pin is `prime-agent` 0.9.1. The
+manifest, package dependencies, and lockfile are checked together.
 
-**Decision.** The upstream engine is consumed as the stock `prime-agent` release tarball pinned in `PRIME_AGENT_RUNTIME.json` (0.8.1, SHA-256 recorded, served from Qredence's R2 mirror), verified by `scripts/check-prime-agent-runtime.mjs` and, on the release job, downloaded and hash-checked end to end (`PRIME_RUNTIME_VERIFY_TARBALL=1`). Vendoring was abolished deliberately — commit b31d4d8a5 "Replace vendored runtime with stock Prime Agent" ended that era, and `docs/guides/upstream-runtime.md` forbids patching upstream code inside this repository.
+**Alternatives.** Copy the engine source into Fleet, or depend on a mutable
+npm version.
 
-**Alternatives.** Vendoring the engine source (the old model); or depending on an npm-published upstream.
+**Trade-off.** The tarball and checksum make the engine byte-specific and keep
+ownership clear. A runtime fix still requires a Fleet pin upgrade, and
+upstream advisories cannot be repaired by patching an engine copy here.
 
-**Trade-offs.** Checksum pinning gives byte-exact reproducibility and immunity to upstream registry surprises, at the price of upstream-fix latency: a bug fix ships only when Fleet bumps the pin, and upstream advisories inside the engine's tree (the unfixable extract-zip GHSA-jmr9-qjv8-65gv) cannot be patched from Fleet at all.
-
-**Status.** Still believed right; it is also a hard repo rule (`AGENTS.md`). Revisit the pin cadence if upstream advisories start accumulating faster than releases.
+The change that ended the vendored-runtime era was
+`b31d4d8a5` on 2026-08-27. The upgrade procedure is in
+`docs/guides/upstream-runtime.md`.
 
 ## HTTP-only browser boundary
 
-**Decision.** Browser code (`web/app`, `web/design`) talks HTTP only; `web/server` is the sole package that imports `prime-agent` (see `docs/guides/web-interface.md`).
+**Decision.** `web/app` and `web/design` communicate with the server through
+Fleet's HTTP, NDJSON, SSE, and protocol types. Only `web/server` imports
+`prime-agent`, `@earendil-works/pi-agent-core`, or `@earendil-works/pi-ai`.
 
-**Alternatives.** Letting the client import engine types/SDK directly; sharing a monolithic package.
+**Trade-off.** The browser bundle stays independent of daemon objects and
+runtime changes. The cost is maintaining `web/protocol` and mapping every
+browser-visible event explicitly.
 
-**Trade-offs.** The engine's API surface never crosses into the browser bundle, which keeps the client small and lets the daemon protocol change without touching UI code. The cost is the contract package (`web/protocol`) that must stay in sync with both sides — guarded by rendering-contract checks in `pnpm run check`.
+`scripts/check-web-boundaries.mjs` enforces the import direction.
 
-**Status.** Still believed right; the boundary is also enforced by lint rules and repo instructions.
+## NDJSON for turns and SSE for session events
 
-## NDJSON turn stream + SSE replay duality
+**Decision.** `POST /api/chat` owns the request-scoped active-turn stream.
+`GET /api/chat/events` owns session-wide pushes, pending dialogs, child-agent
+streams, and replay.
 
-**Decision.** A turn streams over NDJSON from `POST /api/chat`; out-of-turn pushes and reconnects use `GET /api/chat/events` (SSE) with a `Last-Event-ID` cursor persisted in `sessionStorage`. During an active turn the NDJSON stream is authoritative and the SSE handler skips live frames.
+**Alternatives.** Use one WebSocket, SSE for everything, or NDJSON for
+everything.
 
-**Alternatives.** One bidirectional WebSocket; SSE only; NDJSON only.
+**Trade-off.** Two transports add protocol surface, but an active turn has a
+clear request/response lifecycle while dialogs and reconnects have a durable
+session channel. The browser can reconnect without re-running a turn.
 
-**Trade-offs.** Two channels is more surface than one, but it gives strict request/response semantics for the turn, push semantics for dialogs and state frames, and replay without re-execution. A WebSocket would couple turn lifecycle to connection lifecycle — exactly what page reloads and network blips break.
+## Bounded replay and explicit resync
 
-**Status.** Still believed right. `web/app/ARCHITECTURE.md` documents the exact skip rules; revisit if bidirectional features (beyond dialogs) appear.
+**Decision.** `web/server/src/ring-buffer.ts` keeps up to 500 in-memory frames
+per channel with monotonically increasing sequence numbers. If a cursor falls
+behind the retained range, `web/server/src/handlers/chat-events.ts` emits
+`resync-required` and the browser hydrates the session snapshot.
 
-## Ring buffer replay instead of re-execution
+**Alternatives.** Persist every event to disk, or replay the turn by executing
+it again.
 
-**Decision.** Each session keeps an in-memory 500-frame ring buffer with monotonic `seq`; reconnecting clients replay everything after their cursor. If the cursor has fallen out of the buffer, the server emits `state.agent_settled` / `resync-required` and the client refetches the session from `/api/chat/session` — it never asks the agent to redo work.
-
-**Alternatives.** Persisting the event log to disk for unbounded replay; re-running the turn from the last checkpoint.
-
-**Trade-offs.** The buffer is cheap and restart-safe enough (events are recoverable from session transcripts), but it explicitly claims no cross-restart durability — `web/docs/architecture/fleet-adapter-contract-v1.md` records that as a v1 decision ("add no misleading cursor guarantee"). Overflow is handled by an explicit resync signal rather than a silent gap.
-
-**Status.** Still believed right. Add persistence only if sessions grow long enough that 500 frames overflows regularly.
+**Trade-off.** The process has little state to maintain and never repeats
+model work. The buffer cannot promise cross-restart or unbounded history, so
+hydration and sidecars remain the recovery path. The durable contract is in
+`docs/reference/adapter-contract.md`.
 
 ## Managed kernels run server-side
 
-**Decision.** The IPython kernel is provisioned by the server (`IpythonKernelProvisioner`) and prewarmed fire-and-forget at session creation; readiness is exposed on `/api/health` and polled every 15 s by the client. First tool use lazily awaits the kernel.
+**Decision.** The server provisions and prewarms the managed IPython kernel.
+`/api/health` reports readiness, and first tool use can await a kernel that is
+still starting.
 
-**Alternatives.** Client-launched kernels (Jupyter's classic model); blocking session creation until the kernel is warm.
+**Alternatives.** Launch kernels from the browser, or block session creation
+until the kernel is ready.
 
-**Trade-offs.** Blocking would put a ~30 s cold venv boot in front of every new session's UI, so the prewarm is backgrounded and failures surface on first tool use instead. Server-side ownership keeps kernel lifecycle with the process that can also clean it up.
+**Trade-off.** Background prewarming avoids putting kernel startup in front of
+the first screen. Server ownership also lets the bridge manage cleanup and
+per-workspace lifecycle.
 
-**Status.** Still believed right. One wart — a stale docstring claiming boot-time callers await this and that `/api/chat` 503s — is tracked in [cleanup opportunities](cleanup-opportunities).
+## Schema-validated OpenUI artifacts
 
-## OpenUI schema-generated contract
+**Decision.** OpenUI signatures and artifact validation live in
+`web/protocol/src/`. The server validates before storage, and the renderer
+validates again before placing HTML in a sandboxed iframe.
 
-**Decision.** OpenUI artifacts, plan contracts, and component registries are generated/validated from schemas in `web/protocol` (`openui-*` modules), with contract checks (`check:rendering`: message identities, openui, components, agent-plan contract, registries) wired into `pnpm run check`.
+**Alternatives.** Hand-write a component for each artifact, or render free-form
+HTML directly.
 
-**Alternatives.** Hand-written components per artifact type; free-form HTML rendering.
+**Trade-off.** The schema and rendering checks prevent drift between the model
+contract and UI. The cost is maintaining generated signatures and running
+rendering checks on every change. The security constraints are documented in
+[security](security).
 
-**Trade-offs.** Generation from schema keeps the UI and the wire format from drifting, at the cost of running the checks on every change. Free-form HTML was rejected outright for security reasons — artifacts render only through the validated, sandboxed path described in [security](security).
+## One pnpm workspace
 
-**Status.** Still believed right; the checks are the enforcement, so removing them would silently erode the contract.
+**Decision.** The five packages are resolved by one root `pnpm-lock.yaml`.
+`pnpm-workspace.yaml` owns the release-age, trust, install-script, and
+override policy.
 
-## Single pnpm lockfile workspace
+**Alternatives.** Keep separate npm and pnpm installations, or give every
+package its own lockfile.
 
-**Decision.** PR #89 (2026-08-31) unified the repository on one root pnpm workspace (`pnpm-workspace.yaml`, one root `pnpm-lock.yaml`), deleting the root `package-lock.json` (4,137 lines), the web-local lockfile, and the root `.npmrc` (whose `min-release-age=7` became `minimumReleaseAge: 10080`).
+**Trade-off.** One workspace gives CI and developers the same dependency graph
+and keeps the runtime pin synchronized between the server and launcher. The
+cost is that root `npm install` is unsupported and can create a conflicting
+layout.
 
-**Alternatives.** Keeping the npm-root + web-pnpm split; per-package lockfiles.
+## CircleCI validation and package-first publication
 
-**Trade-offs.** One lockfile means one install command, one dependency policy, and one resolution for the engine pin across the launcher and the web server (the runtime check cross-checks the root lockfile). The known scar: a daemon started from a pre-unification install path kept accepting connections but could not spawn workers — now documented as the stale-daemon recovery path in `docs/guides/web-interface.md`.
+**Decision.** `.circleci/config.yml` runs validation and package verification.
+After `ci-success`, release preparation and publication jobs run on `main`.
+Changesets opens a release pull request; publication consumes the verified
+package artifact after that pull request is merged.
 
-**Status.** Settled; never run `npm install` at the root.
+**Alternatives.** Publish from a tag-only job, publish directly from GitHub
+Actions, or let each package publish independently.
 
-## Dual CI with CircleCI-only releases
+**Trade-off.** The release path has one package artifact, one verification
+chain, and one npm publisher. The current GitHub Actions directory contains
+the changelog-fragment check; CircleCI owns the build, tests, package
+verification, and publish jobs.
 
-**Decision.** PRs are validated on both GitHub Actions (`ci.yml`, `nightly-sanity.yml`, `changelog-fragment.yml`) and CircleCI (the `ci` workflow, with JUnit results and artifacts); releases run only on CircleCI. The GitHub Actions release workflow (`release-fleet.yml`, 187 lines) was deleted in PR #100.
+## Product package renamed to `fleet-web`
 
-**Alternatives.** Releases on GitHub Actions; releases on both.
+**Decision.** The public package is `@qredence/fleet`, stored in
+`packages/fleet-web`. Its binary names remain `fleet-agent` and
+`fleet-prime`.
 
-**Trade-offs.** Two CI systems double some compute and require keeping two configs in sync, but CircleCI brought the JUnit result integration and job-level artifacts, and the npm trusted publisher binding is anchored to CircleCI org/project/pipeline-definition IDs — one publish path, one OIDC binding. As a bonus, PR #100 repaired a `config.yml` that did not even compile (misplaced `restore_cache`, invalid `save_cache` key, escaped heredocs).
-
-**Status.** Still believed right while npm trusted publishing is the publish mechanism; revisit if provenance support arrives on either platform (see [release pipeline](deployment--release-pipeline)).
-
-## Version stamped at release time from the tag
-
-**Decision.** `packages/fleet-prime/package.json` carries a placeholder version (`0.1.0`) in git; the CircleCI release job derives the version from the pushed `v*` tag and stamps it with `pnpm version --no-git-tag-version --allow-same-version` before packing.
-
-**Alternatives.** Bumping the version in a release PR (the upstream repo's `prepare v0.5.x` model).
-
-**Trade-offs.** The git tree never carries release versions and re-running a tag reproduces the same stamp; the cost is that the in-repo manifest does not tell you the current release — the tag list does. npm forbids republishing a version, which makes "rebuild the same tag" idempotent for everything except publish.
-
-**Status.** Still believed right for a tag-triggered pipeline.
+**Trade-off.** The directory name now matches its role as the web launcher
+distribution, while retaining the existing command names for users. Package
+metadata, scripts, and docs must use `packages/fleet-web`; `fleet-prime` is
+only the binary and shell-wrapper name.

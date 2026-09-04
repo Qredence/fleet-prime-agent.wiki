@@ -1,43 +1,97 @@
 # Patterns and conventions
 
-The conventions below come from `AGENTS.md`, `docs/guides/`, and the code itself. They are the working agreement for every change in this repo, human or agent.
+Fleet's engineering boundaries are explicit in `AGENTS.md` and
+`ARCHITECTURE.md`. The patterns below are the conventions that most often
+affect a change across the web packages.
 
-## Boundaries
+## Keep runtime knowledge server-side
 
-- **HTTP-only browser code.** `web/app` and `web/design` never import `prime-agent`. Every engine interaction goes through `web/server`'s HTTP/SSE API. Consequence: the client is testable against deterministic doubles, and engine upgrades never touch browser code.
-- **No vendored engine source.** The upstream engine is consumed as the pinned tarball dependency. Engine behavior, providers, models, and daemon protocol changes belong upstream; Fleet wraps, it does not fork engine code.
-- **Standard imports only.** No inline/dynamic imports anywhere except lazy chunk boundaries the bundle budget requires (`lazy(() => import(...))`). Type-only dynamic imports are banned outright.
-- **Configurable keybindings.** No hardcoded key checks (`matchesKey(key, "ctrl+x")`); defaults live in a matchable map like `DEFAULT_FLEET_PANEL_KEYBINDINGS` and remain user-configurable.
+Browser modules in `web/app` and presentation modules in `web/design` must not
+import upstream runtime packages. Add or change an HTTP handler under
+`web/server/src/handlers/`, export it from `web/server/src/index.ts`, and mount
+it through a thin route wrapper in `web/app/src/routes/api/`.
+`scripts/check-web-boundaries.mjs` scans the browser source roots and fails on a
+forbidden runtime import.
 
-## Code style
+Use the supported `AgentConnection` seam. Do not pass `AgentSession`,
+`SessionManager`, extension callbacks, kernel handles, or other mutable
+process-local objects into the browser or protocol package.
 
-- Biome enforces lint and formatting (`pnpm run check` gates every commit). No `any` unless unavoidable; consult `node_modules` types instead of guessing external APIs.
-- Comments only for serious ambiguity; conversational style is short, direct, technical, and emoji-free (also in commits and PRs).
-- Never fix a type error by removing or downgrading code; upgrade the dependency instead.
-- No backward-compatibility code unless explicitly requested.
-- Before wide-ranging edits, read the target files in full — not search snippets.
+## Treat protocol types as a shared contract
 
-## Dependencies
+Put browser-safe event, request, response, and presentation shapes in
+`web/protocol/src/`. Add matching Zod validation under
+`web/protocol/src/schemas/` when a value crosses HTTP or persistence
+boundaries. The server validates incoming requests; the browser validates
+responses and stream frames through `web/app/src/lib/pi/chat-client.ts` and
+`web/app/src/lib/pi/chat-fetch.ts`.
 
-- pnpm only, single root lockfile. `npm install` at the root corrupts the layout; recovery is documented in `docs/guides/web-interface.md`.
-- 7-day minimum release age for every dependency update (`minimumReleaseAge: 10080`; Dependabot cooldown matches). Never bypass for routine updates; for an urgent security patch, install explicitly with `--config.minimum-release-age=0 <pkg>`.
-- Supply-chain pins and overrides live in `pnpm-workspace.yaml` with a comment stating why (`rolldown: 1.2.4` chunking regression, `cytoscape: 3.34.0` provenance, `shiki: 4.4.2` dedupe, security pins for `rimraf`/`nanoid`/`shell-quote`) and are removed by hand once upstream resolves.
+Prefer additive protocol changes. If a change alters required fields, ordering,
+meaning, or privacy, use an explicit capability or protocol version. Clients
+must tolerate unknown optional capability names.
 
-## Validation
+## Map typed lifecycle signals, not model prose
 
-- `pnpm run check` after any code change, full output, fix everything before committing. It does not run tests.
-- Tests run per package from the package root, on instruction (`pnpm exec vitest run src/__tests__/specific.test.ts`). New or modified test files must be run and iterated until they pass.
-- Web-server adapter tests use the deterministic test doubles, never real provider APIs or paid tokens.
-- The client build is guarded by the bundle contract (eager-graph bytes and file count with a 5% ratchet) — see [dependencies](reference--dependencies).
+`web/server/src/event-mapper.ts` is the source of browser-facing lifecycle
+frames. Add a presentation field only when an authoritative typed runtime event
+supports it. Do not infer execution state from arbitrary assistant text, and
+do not expose raw detailed reasoning as a message, diagnostic, export, or
+fallback.
 
-## Git workflow
+Presentation sidecars are Fleet state, not transcript entries. Validate them
+when loading and writing, persist them atomically, and account for session
+delete, fork, replacement, and compaction behavior.
 
-- Conventional commits (`feat(web): ...`, `fix(release): ...`, `chore: ...`, `docs: ...`); `fixes #N`/`closes #N` in the message when a related issue/PR exists.
-- Feature branch → PR → human merge. Never merge your own PR; never force-push.
-- Parallel agents share the worktree: stage only files you changed by explicit path, never `git add -A`/`git add .`; no `reset --hard`, `checkout .`, `clean -fd`, or `stash`.
-- Release cadence: `v*` tag → CircleCI release workflow (see [release pipeline](deployment--release-pipeline)).
+## Keep reducers and adapters testable
 
-## Documentation
+Pure state transitions such as `applyChatStreamEvent` in
+`web/app/src/lib/pi/chat-stream-state.ts` should remain separate from React
+effects and network calls. Keep transport code in
+`web/app/src/lib/pi/chat-client.ts`,
+`web/app/src/lib/pi/chat-fetch.ts`,
+`web/app/src/lib/pi/use-pi-chat-messaging.ts`, and the server handlers. Use
+deterministic in-process connection doubles from
+`web/server/src/in-process-test-connection.ts` for adapter tests.
 
-- Area guides live in `docs/guides/` and are read before working in that area (`web-interface`, `upstream-runtime`, `github-workflow`, `tmux-testing`, `releasing`).
-- This wiki is generated by Droid and uploaded to the Factory app; the shipped package carries its own README per package, no changelog files (PRs and release notes are the record).
+## Handle lifecycle and failure explicitly
+
+Wrap HTTP handlers with `wrapApiHandler` from
+`web/server/src/wrap-api-handler.ts`. Return the shared `FleetErrorEnvelope`,
+scrub local filesystem details, and preserve actionable remediation codes.
+Distinguish a missing or unresumable session from a server fault.
+
+For streams, preserve the difference between active-turn NDJSON and
+out-of-turn SSE. Keep sequence and generation semantics explicit. A bounded
+replay buffer is not a durable event log; overflow and process restart must
+lead to hydration or resync.
+
+## Respect bundle and component checks
+
+Heavy chat surfaces stay lazy when the browser bundle contract requires it.
+`web/app/scripts/check-bundle-budget.mjs` checks the eager graph and forbidden
+chunks. Design changes should pass the generated OpenUI, component registry,
+message identity, plan contract, and rendering checks in
+`web/design/package.json`.
+
+Use top-level imports, precise TypeScript types, and normal workspace package
+boundaries. Avoid `any` unless an external boundary truly cannot be modeled.
+Use pnpm from the workspace root; do not add a root `package-lock.json`.
+
+## Release changes
+
+Changes to the published `@qredence/fleet` package need a Changeset unless
+they are documentation-only, CI-only, or internal. Runtime engine changes
+belong upstream; keep Fleet's pin and adapter compatibility aligned with
+`PRIME_AGENT_RUNTIME.json`. Do not publish or deploy as a local validation
+step.
+
+## Source references
+
+- `AGENTS.md` — repository-wide execution and product-boundary rules.
+- `ARCHITECTURE.md` — ownership, lifecycle, privacy, and dependency direction.
+- `docs/reference/adapter-contract.md` — durable browser/server semantics.
+- `docs/guides/upstream-runtime.md` — runtime pin procedure.
+- `CONTRIBUTING.md` — branch, test, Changeset, and pull-request workflow.
+
+See [development workflow](how-to-contribute--development-workflow) for the normal change
+cycle and [testing](how-to-contribute--testing) for focused validation.

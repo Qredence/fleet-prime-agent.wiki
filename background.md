@@ -2,10 +2,14 @@
 
 **Active contributors:** Zachary BENSALEM, Mario Zechner
 
-This section holds the context that does not fit in reference pages: why the architecture looks the way it does, and the repository's history told through its commits.
+This section holds architectural rationale, repository history, and bounded
+maintenance candidates.
 
-- [Design decisions](background--design-decisions) — the "why" behind each architectural choice, the alternatives that were considered, and the trade-offs accepted, mined from `docs/guides/`, commit messages, and the code itself.
-- [Lore](lore) — the story of Fleet Prime Agent told through verified commits: the vendored-runtime era and its end, the pnpm unification, how the package got its name.
-- [Cleanup opportunities](cleanup-opportunities) — specific, verified leftover candidates in the current tree: dead stubs, doc drift, kept-for-compatibility shims, with effort and risk estimates.
+- [Design decisions](background--design-decisions) explains why the adapter, transport,
+  runtime, and release boundaries look the way they do.
+- [Lore](lore) tells the history of the repository through dated commits.
+- [Cleanup opportunities](cleanup-opportunities) lists verified,
+  non-urgent maintenance candidates.
 
-Start with the design decisions if you want to understand the code; start with the lore if you want to understand the repo.
+Read [design decisions](background--design-decisions) for the technical rationale or
+[lore](lore) for the project timeline.

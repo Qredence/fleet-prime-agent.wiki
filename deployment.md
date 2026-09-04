@@ -2,35 +2,72 @@
 
 **Active contributors:** Zachary BENSALEM, Mario Zechner
 
-Fleet is a local tool, so "deployment" means one thing: publishing the `@qredence/fleet` npm package. Nothing is hosted. There is no server fleet, no database, no SaaS endpoint — the product runs entirely on the user's machine, and the only shared infrastructure is npm itself and the R2 mirror that serves the pinned engine tarballs.
+Fleet is distributed as a local application. Deployment means building and
+publishing the `@qredence/fleet` npm package, not operating a hosted service.
+The package contains the Fleet web bundle and launcher, while Prime Agent is
+installed as a separate checksum-pinned runtime dependency.
 
 ## What gets deployed
 
-A single npm package: [`@qredence/fleet`](packages--fleet-prime). It contains:
+The public package is defined by `packages/fleet-web/package.json`. Its
+allowlist contains:
 
-- the `fleet-agent` and `fleet-prime` launcher bins (both point at `bin/fleet-prime.mjs`)
-- `dist/web/client/` — the built TanStack Start client bundle
-- `dist/web/server/` — the esbuild-bundled `web/server` handlers (`server.js`)
-- `dist/web/launcher.mjs` — the Node HTTP launcher that serves static files and forwards every other request to the bundled handlers
-- a dependency on the stock `prime-agent` engine as a **checksum-pinned tarball URL** from `PRIME_AGENT_RUNTIME.json` (engine 0.8.1, SHA-256 verified, served from Qredence's R2 mirror) — the engine is never republished by Fleet
+- `bin/fleet-prime.mjs`, exposed as both `fleet-agent` and `fleet-prime`;
+- `dist/web/client/`, the browser bundle;
+- `dist/web/server/`, the bundled Fleet server handlers;
+- `dist/web/launcher.mjs`, the Node HTTP launcher;
+- `README.md`, `CHANGELOG.md`, and `LICENSE`.
 
-The package installs the engine as a normal npm dependency at install time, so `npm install -g @qredence/fleet` fetches the pinned tarball and verifies it against the lockfile integrity on the user's machine.
+The release build is assembled by `scripts/build-web-release.mjs`. It copies
+the client output from `web/app/dist/client`, bundles
+`web/app/dist/server/server.js` with esbuild, and copies
+`scripts/prime-agent-web-launcher.mjs` as the packaged launcher. The runtime
+dependencies remain external and are declared in the published package.
 
 ## Install paths
 
-1. **npm package (primary).** `npm install -g @qredence/fleet`, then run `fleet-agent` (or the `fleet-prime` alias) from the project directory you want the agent to work in. That directory becomes the workspace root; the launcher binds to it for the lifetime of the process.
-2. **Source install (development).** `install.sh` clones or reuses a checkout of `Qredence/fleet-prime-agent`, runs `pnpm install --frozen-lockfile` and `pnpm run build` with the unified pnpm workspace, and writes a tiny `fleet-agent` exec shim (default `~/.local/bin/fleet-agent`) that delegates to the checkout's `fleet-prime.sh`. Env overrides (`PRIME_AGENT_REPOSITORY_URL`, `PRIME_AGENT_REPOSITORY_REF`, `PRIME_AGENT_PNPM_VERSION`, `PRIME_AGENT_SHIM_DIR`) exist for pinned installs and testing. The installer refuses to touch an existing `prime-agent` on the PATH.
+### npm package
 
-Requirements: Node.js >= 22.12.0 (enforced by `engines` and checked by the installer), Python 3.10+ for the managed IPython kernel, and git for the source-install path. pnpm 11 is needed for source installs (the installer bootstraps it via `npm exec` if missing).
+```bash
+npm install --global @qredence/fleet
+cd /path/to/project
+fleet-agent
+```
 
-The build and publish steps themselves are automated end to end; see the [release pipeline](deployment--release-pipeline) for the as-built runbook and required one-time setups.
+The package supports macOS and Linux, requires Node.js `>=22.12.0`, and uses
+Python 3.10 or newer for the managed IPython environment. `fleet-prime` is an
+alias for the same launcher. `fleet-agent agent` delegates to the installed
+Prime Agent terminal CLI.
+
+### Source checkout
+
+```bash
+git clone https://github.com/Qredence/fleet-prime-agent.git
+cd fleet-prime-agent
+./fleet-prime.sh install
+```
+
+`install.sh` accepts an empty directory or an existing checkout of the
+configured repository. It checks Git, Node, and npm, selects pnpm 11 or an
+ephemeral configured pnpm version, installs the frozen workspace, builds the
+web runtime, and writes a user-local `fleet-agent` shim. It reports an
+existing `prime-agent` executable and leaves it untouched. The supported
+overrides are `PRIME_AGENT_REPOSITORY_URL`,
+`PRIME_AGENT_REPOSITORY_REF`, `PRIME_AGENT_PNPM_VERSION`, and
+`PRIME_AGENT_SHIM_DIR`.
 
 ## Local-only by design
 
-Fleet binds to loopback and stays there:
+The packaged launcher binds to `127.0.0.1:3000` by default. Its
+`--host` option accepts only `127.0.0.1`, `localhost`, or `::1`; port `0`
+selects an ephemeral port. It rejects requests whose `Host` or `Origin` is
+not loopback. There is no account system or remote deployment mode. The
+[security page](security) explains why this local trust model is paired
+with explicit workspace and artifact validation.
 
-- the launcher's default host is `127.0.0.1`, and `--host` rejects anything that is not `127.0.0.1`, `localhost`, or `::1`
-- every request is filtered by the `Host` header (and `Origin` when present) against the same loopback allowlist; anything else gets `403 Loopback requests only`
-- there are **no accounts, no auth, and no tokens** for the web UI — the trust model is "same user, same machine". The agent executes model-generated code with your user permissions; the [security model](security) explains the boundaries that does and does not imply
+## Release process
 
-If the process can listen on `0.0.0.0`, it is misconfigured — the launcher will refuse before it ever opens a socket.
+CircleCI builds, checks, packages, smoke-tests, and publishes the npm package.
+Changesets prepares release pull requests before the publish job. See the
+[release pipeline](deployment--release-pipeline) for the job graph, credentials, retry
+behavior, and artifact checks.

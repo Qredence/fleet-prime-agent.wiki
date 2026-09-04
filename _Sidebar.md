@@ -1,4 +1,4 @@
-### [Fleet Prime Agent](overview)
+### [Fleet Prime overview](overview)
   - [Architecture](overview--architecture)
   - [Getting started](overview--getting-started)
   - [Glossary](overview--glossary)
@@ -27,20 +27,20 @@
 ---
 
 ### [Packages](packages)
-  - [Launcher package](packages--fleet-prime)
-  - [web-server: the HTTP and SSE bridge package](packages--web-server)
-    - [prime-bridge: the session coordinator](packages--web-server--prime-bridge)
-    - [event-mapper: daemon events to chat frames](packages--web-server--event-mapper)
-    - [daemon-runtime: daemon lifecycle and connections](packages--web-server--daemon-runtime)
-    - [HTTP handlers: the API surface](packages--web-server--http-handlers)
-  - [web/app: the TanStack Start client](packages--web-app)
-    - [The typed HTTP/SSE client](packages--web-app--api-client)
-    - [Client chat state](packages--web-app--chat-state)
-  - [Web design system](packages--web-design)
+  - [Fleet launcher](packages--fleet-web)
+  - [Web server](packages--web-server)
+    - [PrimeBridge](packages--web-server--prime-bridge)
+    - [Event mapper](packages--web-server--event-mapper)
+    - [Daemon runtime](packages--web-server--daemon-runtime)
+    - [HTTP handlers](packages--web-server--http-handlers)
+  - [Web app](packages--web-app)
+    - [API client](packages--web-app--api-client)
+    - [Chat state](packages--web-app--chat-state)
+  - [Web design](packages--web-design)
     - [Tool cards](packages--web-design--tool-cards)
     - [Panels and settings](packages--web-design--panels-settings)
     - [OpenUI rendering](packages--web-design--openui)
-  - [web/protocol: the shared contract package](packages--web-protocol)
+  - [Web protocol](packages--web-protocol)
 
 ---
 
@@ -53,7 +53,9 @@
   - [Session presentation](features--session-presentation)
   - [Slash commands](features--slash-commands)
   - [Workspace browsing](features--workspace-browsing)
-  - [Managed IPython kernels](features--managed-kernels)
+  - [Managed kernels](features--managed-kernels)
+  - [Plans and queue](features--plans-and-queue)
+  - [Subagent conversations](features--subagent-conversations)
 
 ---
 

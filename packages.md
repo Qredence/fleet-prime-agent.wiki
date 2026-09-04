@@ -1,15 +1,34 @@
 # Packages
 
-Fleet Prime Agent is a pnpm workspace of five packages: four under `web/` that build the product (a TanStack Start client, a design system, an HTTP bridge to the engine, and the shared wire contract), plus one published launcher package that installs the checksum-pinned Prime Agent runtime and boots the whole thing from the command line. The browser never imports the engine — `web/server` is the only package allowed to import `prime-agent`, and it talks to the browser exclusively over HTTP.
+Active contributors: Zachary BENSALEM
 
-| Package | Import name | Purpose |
+Fleet Prime is a pnpm workspace with five packages. The package manifests and
+workspace membership are authoritative in `pnpm-workspace.yaml` and the
+package files under `web/` and `packages/`.
+
+| Package | Responsibility | Main boundary |
 | --- | --- | --- |
-| `web/server` | `@prime-agent/web-server` | HTTP + SSE bridge between the browser and the upstream engine daemon. Owns `prime-bridge.ts`, the event mapper, all REST/stream handlers, session presentation persistence, and daemon lifecycle. Read: [web-server](packages--web-server). |
-| `web/app` | `@prime-agent/web` | TanStack Start client app: routes under `web/app/src/routes/` (pages plus the `/api/*` file routes that mount the server handlers) and the feature surface in `web/app/src/lib/pi/`. Read: [web-app](packages--web-app). |
-| `web/design` | `@prime-agent/web-design` | Design system: `src/components`, `src/hooks`, `src/lib`, `src/styles` — base-ui, motion, lucide-react, shadcn-registry pieces, OpenUI components, and streamdown/shiki markdown rendering. Read: [web-design](packages--web-design). |
-| `web/protocol` | `@prime-agent/web-protocol` | Shared contract package: `chat-protocol.ts` (+ Zod schemas in `web/protocol/src/schemas/`), `fleet-contract.ts`, the provider catalog, model patterns, OpenUI artifact validation, and session-label redaction. Read: [web-protocol](packages--web-protocol). |
-| `packages/fleet-prime` | `@qredence/fleet` | The npm-published launcher. Bins `fleet-agent` and `fleet-prime`; ships `dist/web` (client bundle plus esbuild-bundled server); runtime deps are the pinned tarballs from `PRIME_AGENT_RUNTIME.json`. Read: [fleet-prime](packages--fleet-prime). |
+| [Web server](web-server/index.md) | Prime Agent connection, daemon adapter, handlers, event mapping, replay, dialogs, and sidecars | The only package that imports the execution runtime |
+| [Web app](web-app/index.md) | TanStack Start browser application, client state, and API route wrappers | Browser communicates through HTTP, NDJSON, and SSE |
+| [Web design](web-design/index.md) | Fleet React presentation, chat components, panels, settings, tool cards, and OpenUI rendering | Consumes protocol data, not runtime objects |
+| [Web protocol](packages--web-protocol) | Shared wire types, Zod schemas, provider catalog, model patterns, and Fleet contract | Shared browser/server contract |
+| [Fleet launcher](packages--fleet-web) | Public `@qredence/fleet` package and `fleet-agent`/`fleet-prime` binaries | Starts the bundled web runtime or terminal mode |
 
-## Workspace resolution
+The intended dependency direction is documented in
+[architecture](overview--architecture). Runtime-specific work belongs in
+[web server](web-server/index.md); UI-only work belongs in [web design](web-design/index.md)
+or [web app](web-app/index.md).
 
-The workspace is resolved by pnpm 11 (`packageManager: pnpm@11.15.1` in the root `package.json`) through a single root `pnpm-lock.yaml`: `pnpm-workspace.yaml` globs in `packages/fleet-prime`, `web/app`, `web/design`, `web/protocol`, and `web/server`, so one install resolves the entire graph — there is no per-package lockfile and running `npm install` at the root corrupts the layout (recovery steps are in `docs/guides/web-interface.md`). Cross-package references use the `workspace:*` protocol (for example `@prime-agent/web-server` depends on `@prime-agent/web-protocol` at `workspace:*`), except for the engine: `prime-agent` and its `@earendil-works/*` companions are exact tarball URLs pinned to the release recorded in `PRIME_AGENT_RUNTIME.json`, and `scripts/check-prime-agent-runtime.mjs` fails if any of those pins drift from the manifest. Public hoisting (`publicHoistPattern` for `*vite*`, `*@tanstack*`, `*tailwindcss*`) keeps the Vite/TanStack toolchain visible to every workspace member.
+## Build commands
+
+The root `package.json` defines the common workspace commands:
+
+```bash
+pnpm install
+pnpm run check
+pnpm run build:web:release
+pnpm run test:web
+```
+
+The build and validation responsibilities are described in
+[tooling](how-to-contribute--tooling).

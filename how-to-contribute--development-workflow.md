@@ -1,63 +1,75 @@
 # Development workflow
 
-Active contributors: Mario Zechner, Zachary BENSALEM, kt
+Active contributors: Zachary BENSALEM, Mario Zechner, kt
 
-Every change follows the same cycle: branch → change → check → commit → PR → human merge. `pnpm run check` runs after any code change with full output (no tailing); all errors, warnings, and infos get fixed before committing. Tests are not part of `check` — affected vitest files run separately when required (see [testing](how-to-contribute--testing)).
+Every change follows the cycle: branch, inspect, implement, validate, commit,
+open a pull request, and wait for human review.
 
 ```mermaid
 graph LR
-    A[Branch off main] --> B[Make the change]
-    B --> C["pnpm run check (full output)"]
-    C --> D[Run affected tests]
-    D --> E[Commit with explicit paths]
-    E --> F[Push and open a PR]
-    F --> G{Human review}
-    G -->|changes requested| B
-    G -->|approved| H[Merge into main]
+    A["Branch from main"] --> B["Make focused change"]
+    B --> C["pnpm run check"]
+    C --> D["Run focused tests"]
+    D --> E["Commit explicit paths"]
+    E --> F["Open pull request"]
+    F --> G["Human review and merge"]
 ```
 
-## Conventional commits
+## Before editing
 
-Commit subjects follow conventional commits with the affected scope, matching recent history:
+Read `AGENTS.md`, the relevant package source, and its tests. For lifecycle,
+protocol, runtime, or package-boundary work, also read
+`ARCHITECTURE.md` and the relevant guide under `docs/guides/`. Preserve
+pre-existing staged, unstaged, and untracked work.
 
-- `feat(release): publish @qredence/fleet from CircleCI via trusted publishing (#100)`
-- `fix(web, server): simplify session recovery and settings dialog nesting (#97)`
-- `chore: refresh in-range dependencies and document upstream extract-zip advisory (#99)`
-- `feat(web): add OpenUI artifact support`
-- `fix(web): replace polynomial CSS url() regex with linear scanner`
+## Commits and pull requests
 
-When a related issue or PR exists, include `fixes #<number>` or `closes #<number>` in the message so it closes on merge. No emojis in commits, issue or PR comments, or code.
+Use a focused branch and conventional commit subject. Recent examples include
+`feat(web): add first-class subagent conversation tabs`,
+`fix(release): add guarded publication retry`, and
+`chore(release): @qredence/fleet@0.5.5`. Link the issue or pull request in the
+subject when the repository convention calls for it.
 
-## Parallel-agent git safety
+Pull requests should name the affected surface, describe user-visible
+behavior, list checks and tests, and complete
+`.github/PULL_REQUEST_TEMPLATE.md`. Do not merge a pull request yourself.
 
-Multiple agents may work on different files in the same worktree simultaneously. The rules in `AGENTS.md` exist to keep that safe:
+## Changesets
 
-- Only commit files you changed in your session; run `git status` first and verify what you are staging.
-- Stage by explicit path (`git add web/server/src/prime-bridge.ts`), never `git add -A` or `git add .` — those sweep up other agents' work.
-- Never run `git reset --hard`, `git checkout .`, `git clean -fd`, or `git stash` (it stashes everyone's uncommitted work). Never `git commit --no-verify`.
-- Push with `git pull --rebase && git push`; never force-push. If a rebase conflict lands in a file you did not modify, abort and ask the user.
+User-visible changes to `@qredence/fleet` need a Changeset unless the change
+is documentation-only, CI-only, or internal and does not affect the published
+package. Create one with:
 
-## PR etiquette
+```bash
+pnpm changeset
+```
 
-From `docs/guides/github-workflow.md` and `CONTRIBUTING.md`:
+`.github/workflows/changelog-fragment.yml` is a separate PR check, but its
+current path filter targets a nonexistent package `src` directory. Treat that
+workflow as a maintenance candidate rather than as the authoritative release
+rule; Changesets and `scripts/check-changeset.mjs` are the current
+package-release contract.
 
-- One logical change per PR, containing only related files, targeting `main`.
-- Analyze PRs without pulling locally first.
-- Post issue/PR comments through `gh pr comment --body-file` / `gh issue comment --body-file` — never multi-line markdown via `--body` in a shell command. Preview the exact text before posting, and post exactly one final comment unless asked otherwise. If a comment posts malformed, delete it immediately, then post one corrected comment.
-- Keep comments concise, technical, and in the user's tone.
-- Add the existing labels that best describe the affected Fleet surface; multi-surface issues get all relevant labels.
-- Complete the checklist in `.github/PULL_REQUEST_TEMPLATE.md`: read `CONTRIBUTING.md` and `AGENTS.md`, `pnpm run check` passes, tests added or updated for the changed behavior, changelog entry, only related changes.
+## Local validation
 
-## Changelog fragments for packages/fleet-prime
+Run the static gate and the smallest affected behavioral tests:
 
-`.github/workflows/changelog-fragment.yml` fails any PR that changes `packages/fleet-prime/src/` without adding a fragment: a new direct child of `packages/fleet-prime/.changes/` named after the branch slug (release tooling ignores nested paths), containing one release-note bullet, e.g. `- Fixed the frobnicator dropping input on resize.` The `no-changelog` label opts out, and PRs changing more than 3000 files must be split so the check can see the changes. Do not add changelog or change fragments to copied upstream directories — Fleet changes are summarized in PRs and release notes.
+```bash
+pnpm run check
+pnpm --filter @prime-agent/web-server exec vitest run src/__tests__/prime-bridge.test.ts
+pnpm --filter @prime-agent/web test
+```
 
-## Cutting a release
+Use the owning workspace for focused tests. Package, installer, and release
+changes may also need `pnpm run build:web:release`,
+`pnpm run check:package`, `pnpm run check:web:release`, or
+`pnpm run test:release`.
 
-The short version from `docs/guides/releasing.md`:
+## Release preparation
 
-1. Upgrade the runtime pin in `PRIME_AGENT_RUNTIME.json` if needed, then `pnpm install` and `pnpm run check`.
-2. Build and pack: `pnpm run build:web:release && pnpm run release:pack` (authorized release builds only — `pnpm run build` is off-limits for routine agent work).
-3. Push a `v*` tag. The CircleCI `release` workflow builds, re-runs `check` with `PRIME_RUNTIME_VERIFY_TARBALL=1`, stamps the version, packs, smoke-tests the tarball, publishes `@qredence/fleet` to npm via trusted publishing, and creates the GitHub release. Prime Agent itself is never published from Fleet.
-
-Details: [release pipeline](deployment--release-pipeline).
+Changesets release preparation runs in CircleCI after validation on `main`.
+`scripts/prepare-release.mjs` computes the next version, creates a
+`release/fleet-v<version>` pull request, and restricts generated changes to
+the package manifest, changelog, and Changeset files. After that pull request
+is merged, the publication job verifies and publishes the package. See the
+[release pipeline](deployment--release-pipeline).

@@ -1,56 +1,119 @@
 # Getting started
 
-## Prerequisites
+Fleet Prime runs on macOS and Linux with Node.js 22.12.0 or later. The managed
+IPython environment also needs Python 3.10 or later. The minimum versions and
+launch commands are documented in `README.md` and
+`packages/fleet-web/README.md`.
 
-- Node.js >= 22.12.0 (repo-wide `engines` floor)
-- pnpm (the workspace resolves through the root `pnpm-lock.yaml`; `pnpm install` at the root installs everything)
-- Python 3.10+ on PATH if you will use managed IPython kernels
-- A browser for the web app; a terminal for the engine CLI
+## Run the published launcher
 
-The upstream engine itself is not a prerequisite you install manually: `PRIME_AGENT_RUNTIME.json` pins it (currently 0.8.1, served from Qredence's R2 mirror as checksum-verified tarballs), and `pnpm run check` verifies the pin via `check:runtime`.
+Install the public package:
 
-## Clone and install
+```bash
+npm install --global @qredence/fleet
+```
+
+Run it from the project directory the agent should use:
+
+```bash
+cd /path/to/project
+fleet-agent
+```
+
+Open the loopback URL printed by the launcher. Add a provider under
+**Settings → Providers**, or use `/login`, then choose a model in the
+composer. `fleet-prime` is an alias for `fleet-agent`.
+
+The launcher accepts the terminal entry point:
+
+```bash
+fleet-agent agent
+```
+
+`packages/fleet-web/bin/fleet-prime.mjs` forwards that mode to the installed
+Prime Agent CLI. It starts the web bundle when one is present and falls back to
+the source Vite server only for an unbuilt checkout.
+
+## Install and run from source
+
+Clone the repository and run the source installer:
 
 ```bash
 git clone https://github.com/Qredence/fleet-prime-agent.git
 cd fleet-prime-agent
+./fleet-prime.sh install
+```
+
+`install.sh` refuses to clone into a non-empty directory unless it is already
+the expected repository. It checks Git, Node.js, and npm, installs a supported
+pnpm version, installs the frozen workspace, builds the release web runtime,
+and writes a user-writable `fleet-agent` shim. The installer behavior is
+covered by `scripts/check-source-installer.mjs`.
+
+## Develop the workspace
+
+Install dependencies from the repository root:
+
+```bash
 pnpm install
 ```
 
-Never run `npm install` at the repo root: it drops a `package-lock.json` and rewrites `node_modules` to an npm layout. If that happens, delete `package-lock.json` and `node_modules` and re-run `pnpm install` (full recovery in `docs/guides/web-interface.md`).
+Start the web application:
 
-## Validate your checkout
+```bash
+pnpm run dev:web
+```
+
+The development server listens on port 3000. The script is defined in the root
+`package.json` and delegates to the `dev` script in `web/app/package.json`.
+The UI uses the current working directory as the default project unless
+`PRIME_AGENT_WORKSPACE_ROOT` provides an explicit root.
+
+Build the production web bundle:
+
+```bash
+pnpm run build:web:release
+```
+
+This runs the web build, the client bundle check, and
+`scripts/build-web-release.mjs`, which bundles the server launcher into the
+package distribution.
+
+## Validate changes
+
+The primary static gate is:
 
 ```bash
 pnpm run check
 ```
 
-This runs the runtime-manifest check, Biome lint/format, typechecks, source-installer checks, and rendering-contract tests. It does not run the test suites; run those per package when needed (see [testing](how-to-contribute--testing)). `check` must be clean before any commit that changes code.
-
-## Daily commands
-
-| Command | What it does |
-| --- | --- |
-| `pnpm install` | Install/refresh the whole workspace |
-| `pnpm run check` | Full validation gate (no tests) |
-| `pnpm --filter @prime-agent/web run test` | Web app vitest suite |
-| `pnpm run test:web` | Web test target |
-| `pnpm run build:web:release` | Production web build + bundle-contract check + package assembly |
-
-Commands an agent in this repo must not run on its own: `pnpm run dev:web`, `pnpm run build` (except authorized release builds), `pnpm test`. Release builds are driven by CI or an explicit release task.
-
-## Use the released product
+It verifies the runtime pin, Biome checks, browser/runtime boundaries, the
+source installer, design rendering checks, and workspace typechecks. Focused
+commands include:
 
 ```bash
-npm install -g @qredence/fleet
-fleet-agent
+pnpm --filter @prime-agent/web-server exec vitest run src/__tests__/prime-bridge.test.ts
+pnpm --filter @prime-agent/web test
+pnpm run test:web
+pnpm run test:release
 ```
 
-`fleet-agent` serves the web app locally (default host/port printed on boot) and connects it to the engine daemon. `fleet-agent agent` exposes the upstream CLI. See [fleet-prime](packages--fleet-prime) for the launcher's internals.
+Use the owning package for a changed test. `CONTRIBUTING.md`,
+`docs/guides/tmux-testing.md`, and `docs/guides/react-doctor.md` describe the
+contributor and optional audit workflows.
 
-## Where to go next
+## Local behavior and safety
 
-- [Architecture](overview--architecture) — how the tiers fit together
-- [Development workflow](how-to-contribute--development-workflow) — branches, commits, PR etiquette
-- [Web interface guide](packages--web-app) — the client package tour
-- [Glossary](overview--glossary) — vocabulary used across this wiki
+The production launcher binds to loopback and rejects non-loopback host or
+origin requests. Fleet has no user authentication in this local mode; anyone
+who can reach the loopback port is trusted with the workspace. The web process
+can run model-generated commands with the user's permissions, so use trusted
+repositories and review changes. See `SECURITY.md` and
+`droid-wiki/security.md` after generation for the detailed boundary.
+
+## Next steps
+
+- Read [architecture](overview--architecture) before changing package boundaries.
+- Read [testing](how-to-contribute--testing) before adding behavior.
+- Read [the configuration reference](reference--configuration) for
+  runtime and workspace environment variables.

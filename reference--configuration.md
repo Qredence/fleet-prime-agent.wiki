@@ -1,51 +1,75 @@
 # Configuration
 
-**Active contributors:** Mario Zechner, kt, Zachary BENSALEM
+**Active contributors:** Zachary BENSALEM
 
-Every knob verified against the code on `main`. Defaults are stated where the code declares them.
+This page collects the configuration that affects the local Fleet web
+interface, the pinned runtime, and the user's persisted Prime Agent state.
+Defaults come from the current source and package manifests.
 
 ## Environment variables
 
 | Name | Consumer | Purpose | Default |
 | --- | --- | --- | --- |
-| `PRIME_AGENT_WORKSPACE_ROOT` | `web/server/src/workspace-root.ts` | Overrides the workspace root the UI treats as repo root (tree, file API, new sessions). Otherwise Fleet walks up from the start directory to the nearest `.git`. | Nearest `.git` ancestor of the server's cwd |
-| `PRIME_AGENT_SESSION_DIR` | `web/server/src/daemon-runtime.ts` (`sessionDirectoryForCwd`) | Overrides the persistent session store directory. | `<agent dir>/sessions` (`~/.prime/agent/sessions`) |
-| `PRIME_AGENT_CODING_AGENT_SESSION_DIR` | Same, checked second | Second accepted name for the same override. | Same as above |
-| `PRIME_RUNTIME_VERIFY_TARBALL` | `scripts/check-prime-agent-runtime.mjs` | `=1` downloads the pinned runtime tarball and verifies its SHA-256 against `PRIME_AGENT_RUNTIME.json` and its SHA-512 against the pnpm lockfile. | Unset (manifest cross-checks only, no download) |
-| `PRIME_BRIDGE_DEBUG` | `web/server/src/handlers/chat.ts`, `web/server/src/prime-bridge.ts` | `=1` writes per-turn bridge/session debug lines to stderr. | Unset |
-| `VITE_FLEET_PI_CHAT_RUNTIME_URL` | `web/app/src/lib/pi/chat-runtime-url.ts` | Client-side base URL redirect for runtime API paths (`/api/health`, `/api/chat`, `/api/projects`, `/api/workspace` prefixes) when the UI and runtime are served separately. | Empty (same-origin) |
+| `PRIME_AGENT_WORKSPACE_ROOT` | `web/server/src/workspace-root.ts` | Select the root used by the file tree, file reads, and new sessions. | Nearest ancestor containing `.git`, starting from the process cwd |
+| `PRIME_AGENT_SESSION_DIR` | `web/server/src/daemon-runtime.ts` | Override the shared persisted session directory. | Settings value, then `<agent dir>/sessions` |
+| `PRIME_AGENT_CODING_AGENT_SESSION_DIR` | `web/server/src/daemon-runtime.ts` | Alternate name for the session-directory override. | Same as above |
+| `PRIME_RUNTIME_VERIFY_TARBALL` | `scripts/check-prime-agent-runtime.mjs` | When `=1`, download and hash-check the pinned runtime archive. | Manifest and lockfile checks only |
+| `PRIME_BRIDGE_DEBUG` | `web/server/src/prime-bridge.ts`, `web/server/src/handlers/chat.ts` | Write bridge and chat diagnostics to stderr when `=1`. | Unset |
+| `VITE_FLEET_PI_CHAT_RUNTIME_URL` | `web/app/src/lib/pi/chat-runtime-url.ts` | Use a separate base URL for selected runtime API paths. | Same-origin |
 
-Note: `PRIME_PROVIDER_ENV_MAP` (`web/server/src/prime-provider-env-map.ts`) is a TypeScript constant, not an environment variable — it maps built-in provider ids to their credential env var names (e.g. `openai` → `OPENAI_API_KEY`) to label the Settings credential fields, mirrored from pi-ai's private `envMap`.
+`web/server/src/prime-provider-env-map.ts` contains the built-in provider to
+credential-environment mapping. `PRIME_PROVIDER_ENV_MAP` is a TypeScript
+constant, not a user environment variable.
 
-## Repo config files
+## Repository configuration
 
-| Path | What it controls |
+| Path | Controls |
 | --- | --- |
-| `PRIME_AGENT_RUNTIME.json` | The engine pin: `package` (`prime-agent`), `version` (`0.8.1`), release `tarball` URL (Qredence's R2 mirror), and `sha256`. `scripts/check-prime-agent-runtime.mjs` (run by `pnpm run check` as `check:runtime`) cross-checks the `prime-agent` dependency in `packages/fleet-prime/package.json` and `web/server/package.json` and the lockfile specifier against it. |
-| `pnpm-workspace.yaml` | Workspace globs (5 packages), `minimumReleaseAge: 10080` (7 days in minutes), `trustPolicy: no-downgrade` with `trustPolicyExclude`, `blockExoticSubdeps: false`, `allowBuilds` (esbuild, the pinned prime-agent tarball, zeromq, toolchain packages; explicit `false` for `@google/genai`, koffi, protobufjs), `publicHoistPattern`, and dependency `overrides`. |
-| `package.json` (root) | `packageManager: pnpm@11.15.1`, `engines.node >=22.12.0`, workspace scripts (`check`, `build:web:release`, `release:pack`, `test:web`, …), root toolchain devDependencies (Biome 2.5.5, esbuild 0.28.1, TypeScript 7, tsx, husky). |
-| `biome.json` | Formatter (tabs, indent width 3, line width 120) and linter rules with the team's documented relaxations (`noExplicitAny` off, `noNonNullAssertion` off, …) and file includes. |
-| `doctor.config.jsonc` | React Doctor (lint/a11y/architecture scanner) waivers: excluded files and per-rule overrides, each with a dated rationale comment. |
-| `packages/fleet-prime/package.json` | Published package metadata: bins (`fleet-agent`, `fleet-prime`), `engines.node >=22.12.0`, `publishConfig.access: public`, and the pinned tarball dependencies. |
+| `PRIME_AGENT_RUNTIME.json` | The pinned `prime-agent` package, version `0.9.1`, release tarball URL, and SHA-256. |
+| `pnpm-workspace.yaml` | Workspace members, seven-day release age, trust policy, allowed install scripts, exotic dependency handling, and security/build overrides. |
+| `package.json` | Root package manager version (`pnpm@11.15.1`), Node floor, build/check/test/release scripts, and toolchain dependencies. |
+| `packages/fleet-web/package.json` | Published package metadata, binaries, OS allowlist, package file allowlist, and runtime dependencies. |
+| `biome.json` | Repository formatting and lint rules. |
+| `web/doctor.config.jsonc` | React Doctor scope and documented diagnostic waivers for the web packages. |
+| `.circleci/config.yml` | Validation jobs, package verification, Changesets release preparation, and publication jobs. |
 
-## User-state files
+## User state
 
-All under the agent directory `~/.prime/agent/` (resolved via prime-agent's `getAgentDir()`):
+Prime Agent resolves the agent directory under the user's home directory.
+Fleet writes its product-owned state next to upstream state:
 
-| Path | What it is |
+| Path | Owner and contents |
 | --- | --- |
-| `~/.prime/agent/fleet-projects.json` | Fleet's project registry (`web/server/src/project-registry.ts`): `{ version: 1, projects: [...], sessionAssignments }`; written through a serialized atomic temp+rename chain; the launch directory is auto-registered on first load. |
-| `~/.prime/agent/models.json` | Custom provider store (base URLs, API families, model id lists, env var names) read/written by `web/server/src/custom-provider-store.ts` through the provider handlers. |
-| `~/.prime/agent/settings.json`, `~/.prime/agent/auth.json` | Pi settings (read/written by `SettingsManager` behind `getPrimeConfig()`; the `GET`/`PATCH /api/chat/settings` handlers) and provider credentials (`AuthStorage`; `POST`/`DELETE /api/chat/providers`). |
-| `~/.prime/agent/sessions/<sessionId>.jsonl` | Session transcripts. Written only by the daemon; Fleet never appends to them. |
-| `~/.prime/agent/session-artifacts/<sessionId>/presentation.json` | The [session presentation](primitives--session-presentation) sidecar (`web/server/src/prime-agent-presentation.ts`); atomic temp+rename, Zod-validated on load and write. |
-| `~/.prime/agent/session-plan-presentations/<sessionId>/presentations.json` | Durable `ChatPlanPresentation` records (`web/server/src/managed-plan-presentations.ts`); deleted on `compaction_end`, rewritten on fork. |
-| `~/.prime/agent/session-attachments/<sessionId>/` | Managed upload attachments (`web/server/src/managed-attachments.ts`): one `<uuid>.json` metadata file plus its data file per upload; 25 MiB per file, 100 MiB per turn. |
-| `$TMPDIR/prime-agent-<UID>/daemon.sock` | The daemon socket (documented in `docs/guides/web-interface.md`); Fleet probes, and if needed spawns, the pinned daemon here. |
+| `~/.prime/agent/fleet-projects.json` | `web/server/src/project-registry.ts`; registered projects and session assignments |
+| `~/.prime/agent/models.json` | `web/server/src/custom-provider-store.ts`; custom and OpenAI-compatible provider registrations |
+| `~/.prime/agent/settings.json` | Prime Agent settings read through `getPrimeConfig()` |
+| `~/.prime/agent/auth.json` | Prime Agent provider credentials managed by its `AuthStorage` |
+| `~/.prime/agent/sessions/<sessionId>.jsonl` | Upstream session transcripts; Fleet does not append directly |
+| `~/.prime/agent/session-artifacts/<sessionId>/presentation.json` | Fleet session presentation sidecar |
+| `~/.prime/agent/session-plan-presentations/<sessionId>/presentations.json` | Fleet Plan-mode presentation sidecar |
+| `~/.prime/agent/session-attachments/<sessionId>/` | Managed upload metadata and file data |
+| `$TMPDIR/prime-agent-<UID>/daemon.sock` | Local Prime Agent daemon socket |
+
+Sidecars are validated and written by
+`web/server/src/prime-agent-presentation.ts` and
+`web/server/src/managed-plan-presentations.ts`. They are separate from the
+upstream transcript.
 
 ## Runtime toggles
 
-- **Launcher flags** (`packages/fleet-prime/dist/web/launcher.mjs`): `--host <loopback>` (default `127.0.0.1`; accepts only `127.0.0.1`, `localhost`, `::1`), `--port <0-65535>` (default `3000`; `0` picks an ephemeral port), `--help`. Non-loopback hosts, or requests with non-loopback `Host`/`Origin` headers, are rejected. The `fleet-prime agent ...` form of the bin bypasses the web UI and runs the upstream CLI directly.
-- **Tarball verification**: `PRIME_RUNTIME_VERIFY_TARBALL=1` (used by the CircleCI release job) turns the manifest cross-check into a real download-and-hash verification.
-- **Keybinding surface**: panel keybindings are user-configurable, never hardcoded — `web/app/src/lib/pi/panel-keybindings.ts` defines `FleetPanelKeybindingAction` (`toggleResources`, `toggleWorkspace`, `toggleArtifacts`, `closePanel`, `focusPanel`, `focusChat`) with `DEFAULT_FLEET_PANEL_KEYBINDINGS`, overridden per browser from localStorage under `fleet-prime:v1:panel-keybindings`.
-- **OpenUI prompt state**: per-session toggles (`openUI`, `openUIArtifact`, plan mode) select the appended system prompt; because the daemon fixes prompts at worker creation, the bridge reopens the session at safe boundaries (`web/server/src/daemon-runtime.ts`, `web/server/src/prime-bridge.ts`).
+- The packaged launcher accepts `--host`, `--port`, and `--help`.
+  `--host` is loopback-only and defaults to `127.0.0.1`; `--port` defaults to
+  `3000` and accepts `0` for an ephemeral port.
+- `web/app/src/lib/pi/panel-keybindings.ts` defines configurable actions for
+  panel and chat focus. Browser overrides are stored under
+  `fleet-prime:v1:panel-keybindings`.
+- `web/design/src/lib/ui-preferences.ts` stores density and reduced-motion
+  preferences under `fleet-prime:v1:ui-preferences`.
+- Chat requests can select `agent`, `plan`, or `harness` mode and can toggle
+  OpenUI prompting. The daemon fixes its system prompt at worker creation, so
+  `web/server/src/daemon-runtime.ts` can reopen a worker at an idle boundary
+  when the prompt configuration changes.
+
+See [data models](reference--data-models) for the configuration types exposed through
+the web API and [security](security) for the boundaries around
+workspace and credential state.
